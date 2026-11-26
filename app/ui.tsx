@@ -12,6 +12,7 @@ import {
 import { createPortal } from "react-dom";
 import type { Borrow, DeliveriesResponse, List, Member, Offer, Trade, Want } from "../lib/client-types";
 import { composeBorrowedSections } from "../lib/trades-borrowed";
+import { lockPage, unlockPage } from "../lib/page-lock";
 import {
   composeDeliveries,
   finishMismatch,
@@ -152,15 +153,7 @@ export function Dialog({
     const opener = document.activeElement as HTMLElement | null,
       panel = ref.current;
     const backdrop = panel.parentElement!;
-    const siblings = [...document.body.children].filter(
-      (el) => el !== backdrop && el instanceof HTMLElement,
-    ) as HTMLElement[];
-    const prior = siblings.map((el) => el.inert);
-    siblings.forEach((el) => {
-      el.inert = true;
-    });
-    const overflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    lockPage(document, backdrop);
     panel.focus();
     const viewport = () => {
       backdrop.style.height = `${window.visualViewport?.height ?? window.innerHeight}px`;
@@ -212,10 +205,7 @@ export function Dialog({
       document.removeEventListener("keydown", key);
       window.visualViewport?.removeEventListener("resize", viewport);
       window.visualViewport?.removeEventListener("scroll", viewport);
-      document.body.style.overflow = overflow;
-      siblings.forEach((el, i) => {
-        el.inert = prior[i];
-      });
+      unlockPage(document);
       (opener?.isConnected
         ? opener
         : document.getElementById("gallery-heading")
