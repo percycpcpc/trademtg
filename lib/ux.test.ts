@@ -1,6 +1,9 @@
 ﻿import { describe, expect, it } from "vitest";
 import {
   composeDeliveries,
+  deliveryEstimate,
+  deliveryPrice,
+  deliveryTotals,
   finishMismatch,
   groupWants,
   printingCaption,
@@ -61,7 +64,7 @@ describe("deliveries composition", () => {
   const bob: Party = { id: "b", name: "Bob", color: "blue" };
   const delivery = (buyer: Party, qty: number, offerId: string): DeliveryItem => ({
     offerId, wantId: `w-${offerId}`, buyer, cardName: "Lightning Bolt", imageUrl: null,
-    setCode: "lea", collectorNo: "161", qty, finish: "non-foil",
+    scryfallId: offerId, anyVersion: false, setCode: "lea", collectorNo: "161", qty, finish: "non-foil",
     updatedAt: "2026-11-10T00:00:00.000Z",
   });
   it("groups multiple buyers, preserves item order, and sorts by buyer name", () => {
@@ -70,6 +73,20 @@ describe("deliveries composition", () => {
     ]);
     expect(result.map((group) => group.buyer.name)).toEqual(["Alice", "Bob"]);
     expect(result[1].items.map((item) => item.offerId)).toEqual(["new", "old"]);
+  });
+  it("selects each finish, marks fallback, preserves zero, and multiplies quantity", () => {
+    const item = delivery(alice, 3, "zero");
+    expect(deliveryPrice({ usd: "1.25", usdFoil: "2.50" }, "foil")).toEqual({ cents: 250, referenceFinish: "foil", fallback: false });
+    expect(deliveryPrice({ usd: "1.25", usdFoil: null }, "foil")).toEqual({ cents: 125, referenceFinish: "non-foil", fallback: true });
+    expect(deliveryEstimate(item, { usd: "0.00", usdFoil: null })?.totalCents).toBe(0);
+    expect(deliveryEstimate(item, { usd: "1.25", usdFoil: null })?.totalCents).toBe(375);
+    expect(deliveryEstimate(item, { usd: null, usdFoil: null })).toBeNull();
+  });
+  it("keeps partial and wholly missing totals distinct", () => {
+    const items = [delivery(alice, 2, "priced"), delivery(alice, 3, "missing")];
+    expect(deliveryTotals(items, { priced: { usd: "1.50", usdFoil: null } })).toEqual({
+      totalCents: 300, pricedLines: 1, unpricedLines: 1, unpricedCopies: 3,
+    });
   });
 });
 describe("finish and target guidance", () => {

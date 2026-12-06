@@ -38,6 +38,7 @@ import {
   validateImportCommit,
 } from "../../../lib/import-service";
 import { isRestrictForeignKeyError } from "../../../lib/prisma-errors";
+import { lookupCardPrices, normalizePriceIds } from "../../../lib/card-prices";
 const json = async (r: NextRequest) => {
   try {
     return await r.json();
@@ -160,6 +161,12 @@ export async function GET(
       await db.$queryRaw`SELECT 1`;
       return Response.json({ status: "ok" });
     }
+    if (p.join("/") === "cards/prices") {
+      const ids = normalizePriceIds(r.nextUrl.searchParams.get("ids"));
+      return Response.json(await lookupCardPrices(ids), {
+        headers: { "Cache-Control": "public, max-age=300" },
+      });
+    }
     if (p[0] === "members" && p.length === 2) {
       if (!validUuid(p[1]))
         throw new ApiError(400, "INVALID_ID", "Invalid member ID");
@@ -209,6 +216,8 @@ export async function GET(
           offerId: offer.id,
           wantId: offer.wantId,
           buyer: party(offer.want.member),
+          scryfallId: offer.want.scryfallId,
+          anyVersion: offer.want.anyVersion,
           cardName: offer.want.cardName,
           imageUrl: offer.want.imageUrl,
           setCode: offer.want.setCode,
@@ -313,7 +322,9 @@ export async function GET(
     }
     throw new ApiError(404, "NOT_FOUND", "Route not found");
   } catch (e) {
-    return fail(e);
+    const response = fail(e);
+    response.headers.set("Cache-Control", "no-store");
+    return response;
   }
 }
 export async function POST(

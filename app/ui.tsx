@@ -10,11 +10,13 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import type { Borrow, DeliveriesResponse, List, Member, Offer, Trade, Want } from "../lib/client-types";
+import type { Borrow, CardPrice, CardPricesResponse, DeliveriesResponse, DeliveryItem, List, Member, Offer, Trade, Want } from "../lib/client-types";
 import { composeBorrowedSections } from "../lib/trades-borrowed";
 import { lockPage, unlockPage } from "../lib/page-lock";
 import {
   composeDeliveries,
+  deliveryEstimate,
+  deliveryTotals,
   finishMismatch,
   groupWants,
   ImportReport,
@@ -24,6 +26,7 @@ import {
   validQuantity,
   validTargetPrice,
 } from "../lib/ux";
+import { confirmedDeliveries, deliveryOperations, runDeliveryOperations, sameDeliveries, submissionGuard, type DeliveryOperation } from "../lib/delivery-actions";
 import {
   api,
   ApiClientError,
@@ -38,6 +41,7 @@ type Tab = "wantlist" | "trades" | "borrowed" | "deliveries";
 type TradeCache = { rows: Trade[]; nextCursor: string | null; complete: boolean };
 type MemberTabCache = { trades?: TradeCache; borrows?: Borrow[]; deliveries?: DeliveriesResponse };
 const tabCache = new Map<string, MemberTabCache>();
+const priceCache = new Map<string, { price: CardPrice; expires: number }>();
 const activeTab = (value: string | null): Tab =>
   value === "trades" || value === "borrowed" || value === "deliveries" ? value : "wantlist";
 
@@ -635,7 +639,18 @@ export function GalleryApp({ initial }: { initial: List }) {
           invalidateTrades={() => invalidate("trades")}
         />
       ) : (
-        <DeliveriesTab member={list.member} cacheVersion={cacheVersion} />
+        <DeliveriesTab
+          member={list.member}
+          actor={actor}
+          cacheVersion={cacheVersion}
+          invalidateAfterCompletion={(buyerId) => {
+            for (const [id, cached] of tabCache) {
+              delete cached.deliveries;
+              if (id === buyerId || id === list.member.id) delete cached.trades;
+            }
+            setCacheVersion((value) => value + 1);
+          }}
+        />
       )}
       {open && (
         <Sheet
@@ -814,45 +829,155 @@ function BorrowRow({ row, member, actor, onChange }: { row: Borrow; member: Memb
   </article>;
 }
 
-function DeliveriesTab({ member, cacheVersion }: { member: Member; cacheVersion: number }) {
+function moneyUsd(cents: number) { return (cents / 100).toFixed(2); }
+
+function DeliveriesTab({ member, actor, cacheVersion, invalidateAfterCompletion }: {
+  member: Member; actor: string | null; cacheVersion: number;
+  invalidateAfterCompletion: (buyerId: string) => void;
+}) {
   const [data, setData] = useState<DeliveriesResponse | undefined>(
     () => tabCache.get(member.id)?.deliveries,
   );
   const [loading, setLoading] = useState(!data), [error, setError] = useState("");
+  const [prices, setPrices] = useState<Record<string, CardPrice>>({});
+  const [priceState, setPriceState] = useState<"idle"|"loading"|"error">("idle");
+  const [confirming, setConfirming] = useState<{ buyer: DeliveryItem["buyer"]; items: DeliveryItem[]; revision: number }>();
+  const [saving, setSaving] = useState<{ completed: number; total: number }>();
+  const [result, setResult] = useState<{ text: string; error: boolean }>();
+  const [uncertain, setUncertain] = useState<{ operation: DeliveryOperation; buyerId: string }>();
+  const requestVersion = useRef(0), mounted = useRef(true), actorRef = useRef(actor), guard = useRef(submissionGuard());
+  actorRef.current = actor;
   async function load(force = false) {
+    const version = ++requestVersion.current;
     const cached = force ? undefined : tabCache.get(member.id)?.deliveries;
-    if (cached) { setData(cached); setLoading(false); return; }
+    if (cached) { if (version === requestVersion.current) { setData(cached); setLoading(false); } return; }
     setLoading(true); setError("");
     try {
       const result = await api(`/api/members/${member.id}/deliveries`) as DeliveriesResponse;
+      if (!mounted.current || version !== requestVersion.current) return;
       tabCache.set(member.id, { ...tabCache.get(member.id), deliveries: result });
       setData(result);
-    } catch (e) { setError((e as Error).message); }
-    finally { setLoading(false); }
+    } catch (e) { if (version === requestVersion.current) setError((e as Error).message); }
+    finally { if (version === requestVersion.current) setLoading(false); }
   }
-  useEffect(() => { void load(); }, [member.id, cacheVersion]);
+  async function loadPrices(force = false) {
+    const ids = [...new Set((data?.deliveries ?? []).map((item) => item.scryfallId))];
+    if (!ids.length) return;
+    const now = Date.now(), next = { ...prices };
+    const missing = ids.filter((id) => {
+      const hit = priceCache.get(id);
+      if (!force && hit && hit.expires > now) { next[id] = hit.price; return false; }
+      delete next[id];
+      return true;
+    });
+    setPrices(next);
+    if (!missing.length) { setPriceState("idle"); return; }
+    setPriceState("loading");
+    const version = requestVersion.current;
+    try {
+      for (let offset = 0; offset < missing.length; offset += 75) {
+        const batch = missing.slice(offset, offset + 75);
+        const response = await api(`/api/cards/prices?ids=${encodeURIComponent(batch.join(","))}`) as CardPricesResponse;
+        if (!mounted.current || version !== requestVersion.current) return;
+        for (const [id, price] of Object.entries(response.prices)) {
+          priceCache.set(id, { price, expires: Date.now() + 300_000 }); next[id] = price;
+        }
+        setPrices({ ...next });
+        if (offset + 75 < missing.length) await new Promise((resolve) => setTimeout(resolve, 110));
+      }
+      setPriceState("idle");
+    } catch { if (mounted.current && version === requestVersion.current) setPriceState("error"); }
+  }
+  useEffect(() => { void load(true); }, [member.id, cacheVersion]);
+  useEffect(() => { if (data) void loadPrices(); }, [data]);
+  useEffect(() => {
+    mounted.current = true;
+    const focus = () => { if (document.visibilityState === "visible") { void load(true); void loadPrices(); } };
+    addEventListener("focus", focus);
+    return () => { mounted.current = false; requestVersion.current++; removeEventListener("focus", focus); };
+  }, [member.id]);
+
+  async function prepare(group: ReturnType<typeof composeDeliveries>[number]) {
+    if (actor !== member.id || guard.current.busy) return;
+    setResult(undefined);
+    try {
+      const snapshot = await api(`/api/members/${group.buyer.id}?actorMemberId=${member.id}`) as List;
+      const fresh = confirmedDeliveries(snapshot, member.id);
+      let items = group.items;
+      if (!sameDeliveries(group.items, fresh.items)) {
+        items = fresh.items.map((item) => ({ ...item, buyer: group.buyer, imageUrl: group.items.find((old) => old.offerId === item.offerId)?.imageUrl ?? null, updatedAt: new Date().toISOString() }));
+        const next = { deliveries: [...(data?.deliveries ?? []).filter((item) => item.buyer.id !== group.buyer.id), ...items] };
+        tabCache.set(member.id, { ...tabCache.get(member.id), deliveries: next }); setData(next);
+      }
+      if (!items.length) { setResult({ text: "These deliveries changed and have been refreshed.", error: true }); return; }
+      setConfirming({ buyer: group.buyer, items, revision: fresh.revision });
+    } catch (e) { setResult({ text: (e as Error).message, error: true }); }
+  }
+
+  async function complete() {
+    const confirmation = confirming;
+    if (!confirmation || actor !== member.id || !guard.current.enter()) return;
+    setSaving({ completed: 0, total: confirmation.items.length }); setResult(undefined);
+    const operations = deliveryOperations(confirmation.items, member.id, confirmation.revision);
+    const expectedActor = actor;
+    const outcome = await runDeliveryOperations(operations, confirmation.revision,
+      async (operation) => api(`/api/offers/${operation.offerId}/done`, { method: "POST", body: operation.body }),
+      () => mounted.current && actorRef.current === expectedActor,
+      (completed, total) => { setSaving({ completed, total }); invalidateAfterCompletion(confirmation.buyer.id); });
+    guard.current.leave(); setSaving(undefined); setConfirming(undefined);
+    if (outcome.stopped === "complete") {
+      setResult({ text: `Saved ${confirmation.items.reduce((sum, item) => sum + item.qty, 0)} cards delivered to ${confirmation.buyer.name}.`, error: false });
+    } else if (outcome.stopped === "failure") {
+      const failure = outcome.error;
+      const clientError = failure instanceof ApiClientError;
+      const uncertainFailure = !clientError || failure.status >= 500;
+      if (uncertainFailure && outcome.uncertain) setUncertain({ operation: outcome.uncertain, buyerId: confirmation.buyer.id });
+      setResult({ text: uncertainFailure && !outcome.completed ? "Completion could not be confirmed. Retry checking this operation." : `Completed ${outcome.completed} of ${confirmation.items.length} offers. Remaining deliveries have been refreshed.`, error: true });
+      invalidateAfterCompletion(confirmation.buyer.id);
+    }
+    await load(true);
+  }
+
+  async function retryUncertain() {
+    if (!uncertain || guard.current.busy || !guard.current.enter()) return;
+    try {
+      await api(`/api/offers/${uncertain.operation.offerId}/done`, { method: "POST", body: uncertain.operation.body });
+      invalidateAfterCompletion(uncertain.buyerId); setUncertain(undefined);
+      setResult({ text: "The operation was confirmed. Review refreshed remaining deliveries before continuing.", error: false });
+    } catch { setResult({ text: "Completion could not be confirmed. Retry checking this operation.", error: true }); }
+    finally { guard.current.leave(); await load(true); }
+  }
   const groups = composeDeliveries(data?.deliveries ?? []);
   return <main className="list-main">
     <section className="list-hero"><p>交收清單</p><h1>Deliveries</h1></section>
+    <p className="muted">Scryfall USD references for the listed printings; actual exchange values may differ.</p>
+    {result && <p role={result.error ? "alert" : "status"} className={result.error ? "error" : undefined}>{result.text} {uncertain && <button onClick={() => void retryUncertain()}>Retry checking this operation</button>}</p>}
     {loading && <p role="status">Loading deliveries…</p>}
     {error && <p role="alert" className="error">{error} <button onClick={() => void load(true)}>Try again</button></p>}
+    {priceState === "loading" && <p role="status">Loading estimates…</p>}
+    {priceState === "error" && <p role="alert" className="error">Estimates unavailable. <button onClick={() => void loadPrices(true)}>Try again</button></p>}
     {!loading && !data?.deliveries.length && <div className="empty"><p>Nothing to deliver.</p></div>}
-    {!loading && groups.map((group) => (
+    {!loading && groups.map((group) => {
+      const totals = deliveryTotals(group.items, prices), copies = group.items.reduce((sum, item) => sum + item.qty, 0);
+      return (
       <section className="borrow-section" key={group.buyer.id}>
         <div className="section-heading">
           <h2 style={{ color: group.buyer.color }}>{group.buyer.name}</h2>
-          <p>{group.items.reduce((sum, item) => sum + item.qty, 0)} cards</p>
+          <div className="delivery-heading"><p>{copies} cards</p><p>{totals.pricedLines === 0 ? "No estimate available" : `${totals.unpricedLines ? "partial est. " : "est. "}US$${moneyUsd(totals.totalCents)}`}{totals.unpricedLines > 0 && <small>{totals.unpricedLines} lines / {totals.unpricedCopies} cards without estimates</small>}</p>
+          {actor === member.id && <button disabled={!!saving} onClick={() => void prepare(group)}>Delivered</button>}</div>
         </div>
+        {confirming?.buyer.id === group.buyer.id && <div className="inline-confirm"><p>Mark all {confirming.items.reduce((sum, item) => sum + item.qty, 0)} cards across {confirming.items.length} offers to {group.buyer.name} as delivered? This records finished trades and reduces their wantlist. This cannot be undone.</p><small>An interruption may leave some offers completed.</small><div><button disabled={!!saving} onClick={() => setConfirming(undefined)}>Cancel</button> <button className="primary" disabled={!!saving} onClick={() => void complete()}>Confirm delivered</button></div>{saving && <p role="status">Saving… {saving.completed}/{saving.total} offers</p>}</div>}
         <div className="history-list">
-          {group.items.map((item) => (
+          {group.items.map((item) => { const estimate = deliveryEstimate(item, prices[item.scryfallId]); return (
             <article className="history-row delivery-row" key={item.offerId}>
               <CardThumb imageUrl={item.imageUrl} name={item.cardName} />
               <div className="row-card"><b>{item.cardName}</b><span>{item.setCode.toUpperCase()} · #{item.collectorNo} · {item.qty}× · {item.finish}</span></div>
+              <div className="delivery-price">{estimate ? <><span>~US${moneyUsd(estimate.cents)} each · ~US${moneyUsd(estimate.totalCents)} total</span>{estimate.fallback && <small>{estimate.referenceFinish} reference</small>}</> : <span>No estimate available</span>}{item.anyVersion && <small>reference printing; delivered version may differ</small>}</div>
             </article>
-          ))}
+          )})}
         </div>
       </section>
-    ))}
+    )})}
   </main>;
 }
 

@@ -1,4 +1,4 @@
-import type { DeliveryItem, Finish, FoilPref, Party, Want } from "./client-types";
+import type { CardPrice, DeliveryItem, Finish, FoilPref, Party, Want } from "./client-types";
 
 const colorSections = [
   "White",
@@ -94,6 +94,38 @@ export function composeDeliveries(deliveries: DeliveryItem[]) {
   }
   return [...groups.values()]
     .sort((a, b) => a.buyer.name.localeCompare(b.buyer.name));
+}
+export function parseUsdCents(value: string | null) {
+  if (value === null || !/^\d+(?:\.\d{1,2})?$/.test(value)) return null;
+  const [whole, fraction = ""] = value.split(".");
+  const cents = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+  return Number.isSafeInteger(cents) && cents >= 0 ? cents : null;
+}
+export function deliveryPrice(price: CardPrice | undefined, finish: Finish) {
+  const preferred = finish === "foil" ? price?.usdFoil : price?.usd;
+  const fallback = finish === "foil" ? price?.usd : price?.usdFoil;
+  const preferredCents = parseUsdCents(preferred ?? null);
+  if (preferredCents !== null)
+    return { cents: preferredCents, referenceFinish: finish, fallback: false };
+  const fallbackCents = parseUsdCents(fallback ?? null);
+  return fallbackCents === null ? null : {
+    cents: fallbackCents,
+    referenceFinish: finish === "foil" ? "non-foil" as const : "foil" as const,
+    fallback: true,
+  };
+}
+export function deliveryEstimate(item: DeliveryItem, price: CardPrice | undefined) {
+  const unit = deliveryPrice(price, item.finish);
+  return unit ? { ...unit, totalCents: unit.cents * item.qty } : null;
+}
+export function deliveryTotals(items: DeliveryItem[], prices: Record<string, CardPrice>) {
+  let totalCents = 0, unpricedLines = 0, unpricedCopies = 0;
+  for (const item of items) {
+    const estimate = deliveryEstimate(item, prices[item.scryfallId]);
+    if (estimate) totalCents += estimate.totalCents;
+    else { unpricedLines++; unpricedCopies += item.qty; }
+  }
+  return { totalCents, pricedLines: items.length - unpricedLines, unpricedLines, unpricedCopies };
 }
 export function tileStatus(want: Want) {
   const active = want.offers.filter((o) => o.status === "open");
