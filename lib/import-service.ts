@@ -65,8 +65,10 @@ export async function resolveImportLines(
         ? { set: l.setCode, collector_number: l.collectorNo }
         : null,
     (l: ResolvedLine) =>
-      l.setCode ? { name: l.parsedName, set: l.setCode } : null,
-    (l: ResolvedLine) => ({ name: l.parsedName }),
+      l.setCode
+        ? { name: frontFaceName(l.parsedName!), set: l.setCode }
+        : null,
+    (l: ResolvedLine) => ({ name: frontFaceName(l.parsedName!) }),
   ].entries()) {
     const pending = candidates.filter((x) => !result[x.index].scryfallId),
       unique = [

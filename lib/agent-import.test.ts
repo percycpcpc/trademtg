@@ -48,6 +48,44 @@ describe("tolerant decklist parsing", () => {
     expect(line.scryfallId).toBe("delver-id");
   });
 
+  it("resolves split-card full names like 'Wear // Tear' via Scryfall collection lookup", async () => {
+    const fetchMock = vi.fn(async (_url: string, init: any) => {
+      const body = JSON.parse(init.body);
+      const data: any[] = [];
+      const notFound: any[] = [];
+      for (const id of body.identifiers) {
+        if (id.collector_number === "343" && id.set === "moc") {
+          data.push({
+            id: "wear-tear-id",
+            name: "Wear // Tear",
+            set: "moc",
+            collector_number: "343",
+          });
+        // Scryfall /cards/collection rejects full 'A // B' names in `name`
+        } else if (id.name?.includes(" // ")) {
+          notFound.push(id);
+        } else if (id.name === "Wear" && (!id.set || id.set === "moc")) {
+          data.push({
+            id: "wear-tear-id",
+            name: "Wear // Tear",
+            set: "moc",
+            collector_number: "343",
+          });
+        } else {
+          notFound.push(id);
+        }
+      }
+      return { ok: true, json: async () => ({ data, not_found: notFound }) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const [withSet, bare] = await resolveImportLines(
+      parseImport("1 Wear // Tear (MOC) 343\n1 Wear // Tear"),
+    );
+    expect(withSet.scryfallId).toBe("wear-tear-id");
+    expect(bare.scryfallId).toBe("wear-tear-id");
+  });
+
   it("matches split card full names and front faces", () => {
     expect(importNamesMatch("Wear // Tear", "Wear // Tear")).toBe(true);
     expect(importNamesMatch("Wear", "Wear // Tear")).toBe(true);
