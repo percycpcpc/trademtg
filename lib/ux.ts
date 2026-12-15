@@ -1,6 +1,6 @@
 import type { CardPrice, DeliveryItem, Finish, FoilPref, Party, Want } from "./client-types";
 
-const colorSections = [
+export const colorSections = [
   "White",
   "Blue",
   "Black",
@@ -9,7 +9,7 @@ const colorSections = [
   "Multi",
   "Colorless",
 ];
-const typeSections = [
+export const typeSections = [
   "Land",
   "Battle",
   "Planeswalker",
@@ -20,14 +20,14 @@ const typeSections = [
   "Artifact",
   "Other",
 ];
-const rarityOrder: Record<string, number> = {
+export const rarityOrder: Record<string, number> = {
   mythic: 0,
   rare: 1,
   uncommon: 2,
   common: 3,
 };
 
-function colorGroup(want: Want) {
+export function colorGroup(want: Pick<Want, "colors">) {
   return want.colors.length > 1
     ? "Multi"
     : ((

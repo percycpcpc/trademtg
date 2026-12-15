@@ -15,6 +15,8 @@ export const ERROR_CODES = [
   "INVALID_CURSOR",
   "INVALID_BORROW",
   "INVALID_PRINTING",
+  "INVALID_EXPORT_FILTER",
+  "INVALID_EXPORT_SORT",
   "ACTOR_REQUIRED",
   "OWNER_REQUIRED",
   "OFFERER_REQUIRED",
@@ -69,7 +71,7 @@ export const LLMS_TXT = `# TradeMTG
    Body: {"actorMemberId":"<id>","requestId":"<uuid>","expectedRevision":<revision>,"text":"...","mode":"replace","ignoreBasics":true,"commit": true}
    Returns {"mode","batchId","revision","added":[{"scryfallId","cardName","qty"}],"removed":[...],"changed":[{"scryfallId","cardName","previousQty","qty"}],"unresolved":[],"keptWithOpenOffers":[...]}
    If any line is unmatched, returns 422 UNRESOLVED_LINES with details.unmatched and writes nothing.
-4. Read back as text with unresolved lines preserved: GET /api/members/{id}/export (text/plain, "# unresolved: <line>" comments)
+4. Read back as text with unresolved lines preserved: GET /api/members/{id}/export (text/plain; optional filter=all|unoffered|offerer&offerer=<uuid>&sort=default|name|set|type|color)
    JSON variant: GET /api/members/{id}/export?format=json | Compact list read: GET /api/members/{id}?compact=1 -> {"member":{"id","name","revision"},"wants":[{"name","qty","scryfallId"}]}
 
 ## Import modes & parsing
@@ -243,9 +245,12 @@ export function buildOpenApiSpec() {
         parameters: [idParam("id", "Member UUID")],
         get: {
           tags: ["Agent Imports", "Members & Wantlists"],
-          summary: "Export wantlist as plain text (with # unresolved: comments) or JSON",
+          summary: "Export wantlist as plain text (with # unresolved: comments for full list) or JSON, with optional offer filtering and sorting",
           parameters: [
             { name: "format", in: "query", schema: { type: "string", enum: ["json"] }, description: "Return {member, wants:[{name,qty,scryfallId}], unresolved:[{lineNo,line,reason}]}" },
+            { name: "filter", in: "query", schema: { type: "string", enum: ["all", "unoffered", "offerer"], default: "all" }, description: "Filter exported wants: full list, unoffered (no open offers), or open offers by one member" },
+            { name: "offerer", in: "query", schema: uuid, description: "Required member UUID when filter=offerer" },
+            { name: "sort", in: "query", schema: { type: "string", enum: ["default", "name", "set", "type", "color"], default: "default" }, description: "Sort order for exported wants" },
           ],
           responses: {
             "200": {
@@ -255,6 +260,7 @@ export function buildOpenApiSpec() {
                 "application/json": { schema: { type: "object" } },
               },
             },
+            "400": errorResponse("INVALID_ID, INVALID_EXPORT_FILTER, or INVALID_EXPORT_SORT"),
             "404": errorResponse("MEMBER_NOT_FOUND"),
           },
         },

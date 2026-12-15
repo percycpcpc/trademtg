@@ -28,6 +28,15 @@ import {
 } from "../lib/ux";
 import { confirmedDeliveries, deliveryOperations, runDeliveryOperations, sameDeliveries, submissionGuard, type DeliveryOperation } from "../lib/delivery-actions";
 import {
+  buildExportText,
+  buildExportUrl,
+  exportOfferers,
+  filterWantsForExport,
+  sortWantsForExport,
+  type ExportFilter,
+  type ExportSort,
+} from "../lib/wantlist-export";
+import {
   api,
   ApiClientError,
   Draft,
@@ -286,7 +295,7 @@ export function GalleryApp({ initial }: { initial: List }) {
     [memberError, setMemberError] = useState(false);
   const [openWantId, setOpenWantId] = useState<string | null>(null),
     [panel, setPanel] = useState<"import" | "add" | "repair" | null>(null),
-    [exporting, setExporting] = useState(false),
+    [exportOpen, setExportOpen] = useState(false),
     [notice, setNotice] = useState(""),
     [groupMode, setGroupMode] = useState<"color" | "set" | "type">("color"),
     [tab, setTabState] = useState<Tab>(() => activeTab(searchParams.get("tab"))),
@@ -380,15 +389,6 @@ export function GalleryApp({ initial }: { initial: List }) {
       setNotice((error as Error).message);
     }
   }
-  const exportLink = (
-    <a
-      className="button"
-      title="Download quantities and card names"
-      href={`/api/members/${list.member.id}/export`}
-    >
-      Download matched cards
-    </a>
-  );
   return (
     <>
       <header>
@@ -433,21 +433,14 @@ export function GalleryApp({ initial }: { initial: List }) {
               <button disabled title="Add or match a card before exporting.">
                 Export .txt
               </button>
-            ) : issues ? (
+            ) : (
               <button
-                title="Download quantities and card names"
-                onClick={() => setExporting(!exporting)}
+                type="button"
+                title="Download or copy wantlist"
+                onClick={() => setExportOpen(true)}
               >
                 Export .txt
               </button>
-            ) : (
-              <a
-                className="button"
-                title="Download quantities and card names"
-                href={`/api/members/${list.member.id}/export`}
-              >
-                Export .txt
-              </a>
             )}
           </nav>
         )}
@@ -479,30 +472,6 @@ export function GalleryApp({ initial }: { initial: List }) {
             Couldn’t refresh this list. Showing the last update.{" "}
             <button onClick={() => store.refresh(actor)}>Retry</button>
           </p>
-        )}
-        {exporting && tab === "wantlist" && (
-          <aside className="toolbar-panel">
-            <p>
-              {issues} unmatched lines won’t be included. Export the{" "}
-              {list.wants.length} cards already on {owner ? "your" : "this"} list?
-            </p>
-            {list.wants.length ? (
-              exportLink
-            ) : (
-              <p>Add or match a card before exporting.</p>
-            )}
-            {owner && (
-              <button
-                onClick={() => {
-                  setExporting(false);
-                  setPanel("repair");
-                }}
-              >
-                Fix matches
-              </button>
-            )}
-            <button onClick={() => setExporting(false)}>Cancel</button>
-          </aside>
         )}
         {owner && !list.wants.length && (
           <p className="muted">Add or match a card before exporting.</p>
@@ -684,6 +653,17 @@ export function GalleryApp({ initial }: { initial: List }) {
           close={() => setPanel(null)}
           repair={() => setPanel("repair")}
           announce={setNotice}
+        />
+      )}
+      {exportOpen && (
+        <ExportDialog
+          list={list}
+          owner={owner}
+          close={() => setExportOpen(false)}
+          onRepair={() => {
+            setExportOpen(false);
+            setPanel("repair");
+          }}
         />
       )}
       {panel === "repair" && actor && (
@@ -1403,7 +1383,7 @@ function MarkDoneDialog({ want, offer, store, actor, close, complete }: { want: 
     <button className="primary" disabled={pending} onClick={() => void submit()}>{pending ? "Saving…" : "Mark trade done"}</button>
   </Dialog>;
 }
-type CardPrint = Card & { imageUrl: string | null; rarity: string; releasedAt: string; finishes: string[] };
+type CardPrint = Card & { imageUrl: string | null; setName: string; rarity: string; releasedAt: string; finishes: string[] };
 function PrintingDialog({ want, store, actor, close, changed }: {
   want: Want; store: ListStore; actor: string; close: () => void; changed: (message: string) => void;
 }) {
@@ -1506,27 +1486,253 @@ function AcceptablePrintings({ want, store, actor, editable, setNotice }: {
     </>}
   </section>;
 }
-function AllPrintings({ cardName }: { cardName: string }) {
-  const [prints, setPrints] = useState<CardPrint[]>([]), [status, setStatus] = useState("Loading…");
+function AllPrintings({
+  want,
+  owner,
+  actor,
+  store,
+  setNotice,
+}: {
+  want: Want;
+  owner: boolean;
+  actor: string | null;
+  store: ListStore;
+  setNotice: (message: string) => void;
+}) {
+  const [prints, setPrints] = useState<CardPrint[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
+  const [filter, setFilter] = useState("");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [imgError, setImgError] = useState(false);
+  const [pending, setPending] = useState(false);
+
   useEffect(() => {
     const controller = new AbortController();
-    api(`/api/cards/prints?name=${encodeURIComponent(cardName)}`, { signal: controller.signal })
-      .then((result) => { setPrints(result.prints); setStatus(""); })
-      .catch((error) => { if (error.name !== "AbortError") setStatus((error as Error).message); });
+    setLoading(true);
+    setError("");
+    api(`/api/cards/prints?name=${encodeURIComponent(want.cardName)}`, {
+      signal: controller.signal,
+    })
+      .then((result) => {
+        setPrints(result.prints ?? []);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (err.name !== "AbortError") {
+          setError((err as Error).message || "Couldn’t load printings.");
+          setLoading(false);
+        }
+      });
     return () => controller.abort();
-  }, [cardName]);
-  return <section className="all-printings">
-    <h3>All printings · {prints.length}</h3>
-    <div className="printing-grid all-printings-grid">
-      {prints.map((print) => <article key={print.scryfallId}>
-        {print.imageUrl ? <img className="row-thumb" src={print.imageUrl} alt="" /> : <span className="row-thumb printing-placeholder">{print.cardName}</span>}
-        <small>{print.setCode.toUpperCase()} · #{print.collectorNo}</small>
-        <small className="muted">{print.rarity}</small>
-      </article>)}
-    </div>
-    {!status && !prints.length && <p className="muted">No printings found.</p>}
-    {status && <p role="status" className="muted">{status}</p>}
-  </section>;
+  }, [want.cardName, retry]);
+
+  useEffect(() => {
+    setSelectedId(null);
+    setFilter("");
+  }, [want.cardName]);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [selectedId]);
+
+  const rawFilter = filter.trim().toLowerCase();
+  const normalizedFilter = rawFilter.replace(/^#/, "");
+  const isFiltering = normalizedFilter.length > 0;
+  const visiblePrints = isFiltering
+    ? prints.filter(
+        (print) =>
+          print.setCode.toLowerCase().includes(normalizedFilter) ||
+          (print.setName ?? "").toLowerCase().includes(normalizedFilter) ||
+          print.collectorNo.toLowerCase().includes(normalizedFilter),
+      )
+    : prints;
+  const selected = selectedId
+    ? prints.find((print) => print.scryfallId === selectedId)
+    : undefined;
+  const selectedAcceptable = selected
+    ? want.printings.find((item) => item.scryfallId === selected.scryfallId)
+    : undefined;
+
+  async function addAcceptable(print: CardPrint) {
+    if (!actor || pending || want.printings.length >= 12) return;
+    setPending(true);
+    setNotice("Saving…");
+    try {
+      await store.mutate(
+        {
+          url: `/api/wants/${want.id}/printings`,
+          method: "POST",
+          data: { scryfallId: print.scryfallId },
+        },
+        actor,
+      );
+      setNotice(`Added ${print.setCode.toUpperCase()} · #${print.collectorNo}`);
+    } catch (err) {
+      setNotice((err as Error).message);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function removeAcceptable(printingId: string) {
+    if (!actor || pending) return;
+    setPending(true);
+    setNotice("Saving…");
+    try {
+      await store.mutate(
+        {
+          url: `/api/wants/${want.id}/printings/${printingId}`,
+          method: "DELETE",
+          data: {},
+        },
+        actor,
+      );
+      setNotice("Acceptable printing removed.");
+    } catch (err) {
+      setNotice((err as Error).message);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <section className="all-printings">
+      <h3>{loading ? "All printings" : `All printings · ${prints.length}`}</h3>
+      {loading ? (
+        <p role="status" className="muted">
+          Loading printings…
+        </p>
+      ) : error ? (
+        <p role="alert" className="error">
+          {error}{" "}
+          <button type="button" onClick={() => setRetry((n) => n + 1)}>
+            Retry
+          </button>
+        </p>
+      ) : !prints.length ? (
+        <p className="muted">No printings found.</p>
+      ) : (
+        <>
+          <label className="printing-filter">
+            Filter by set or collector #
+            <input
+              value={filter}
+              autoComplete="off"
+              placeholder="e.g. LEA, Alpha, #161"
+              onChange={(e) => setFilter(e.target.value)}
+            />
+          </label>
+          {isFiltering && (
+            <p className="muted all-printings-count">
+              Showing {visiblePrints.length} of {prints.length} printings
+            </p>
+          )}
+          <div
+            className={
+              selected ? "all-printings-layout has-preview" : "all-printings-layout"
+            }
+          >
+            {selected && (
+              <div className="printing-preview">
+                {selected.imageUrl && !imgError ? (
+                  <img
+                    src={selected.imageUrl}
+                    alt={`${selected.cardName} (${selected.setCode.toUpperCase()})`}
+                    onError={() => setImgError(true)}
+                  />
+                ) : (
+                  <div className="printing-preview-placeholder">
+                    <span>{selected.cardName}</span>
+                  </div>
+                )}
+                <p className="printing-preview-caption">
+                  <strong>{selected.setCode.toUpperCase()}</strong> · #{selected.collectorNo}
+                  {selected.setName ? ` · ${selected.setName}` : ""} · {selected.rarity}
+                  {selected.finishes.length ? ` · ${selected.finishes.join(", ")}` : ""}
+                </p>
+                <div className="printing-preview-actions">
+                  {owner &&
+                    actor &&
+                    (selectedAcceptable ? (
+                      <button
+                        type="button"
+                        disabled={pending}
+                        onClick={() => void removeAcceptable(selectedAcceptable.id)}
+                      >
+                        {pending ? "Saving…" : "Remove from acceptable"}
+                      </button>
+                    ) : want.printings.length < 12 ? (
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={pending}
+                        onClick={() => void addAcceptable(selected)}
+                      >
+                        {pending ? "Saving…" : "Add to acceptable printings"}
+                      </button>
+                    ) : null)}
+                  <button type="button" onClick={() => setSelectedId(null)}>
+                    Hide preview
+                  </button>
+                </div>
+              </div>
+            )}
+            <div className="all-printings-list">
+              {!visiblePrints.length ? (
+                <p className="muted">No printings match your filter.</p>
+              ) : (
+                visiblePrints.map((print) => {
+                  const isSelected = selected?.scryfallId === print.scryfallId;
+                  const isPreferred = want.printings.some(
+                    (item) => item.scryfallId === print.scryfallId,
+                  );
+                  const isCurrent = want.scryfallId === print.scryfallId;
+                  const year = print.releasedAt ? print.releasedAt.slice(0, 4) : "";
+                  const finishes = print.finishes.length
+                    ? print.finishes.join(", ")
+                    : "";
+                  return (
+                    <button
+                      key={print.scryfallId}
+                      type="button"
+                      aria-pressed={isSelected}
+                      className={
+                        isSelected ? "all-printing-row selected" : "all-printing-row"
+                      }
+                      onClick={() =>
+                        setSelectedId((cur) =>
+                          cur === print.scryfallId ? null : print.scryfallId,
+                        )
+                      }
+                    >
+                      <span className="all-printing-head">
+                        <strong className="all-printing-code">
+                          {print.setCode.toUpperCase()} · #{print.collectorNo}
+                        </strong>
+                        {isPreferred && (
+                          <span className="printing-badge preferred">★ Preferred</span>
+                        )}
+                        {isCurrent && (
+                          <span className="printing-badge current">Current</span>
+                        )}
+                      </span>
+                      <span className="all-printing-meta muted">
+                        {[print.setName, year, print.rarity, finishes]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </>
+      )}
+    </section>
+  );
 }
 function Sheet({
   want,
@@ -1643,7 +1849,7 @@ function Sheet({
         </section>
       )}
       <AcceptablePrintings want={want} store={store} actor={actor} editable={owner} setNotice={setNotice} />
-      {want.printings.length === 0 && <AllPrintings cardName={want.cardName} />}
+      <AllPrintings want={want} owner={owner} actor={actor} store={store} setNotice={setNotice} />
       {actor && !owner && (
         <OfferEditor want={want} store={store} actor={actor} />
       )}
@@ -2334,6 +2540,174 @@ function ImportSheet({
           )}
         </>
       )}
+    </Dialog>
+  );
+}
+
+function ExportDialog({
+  list,
+  owner,
+  close,
+  onRepair,
+}: {
+  list: List;
+  owner: boolean;
+  close: () => void;
+  onRepair: () => void;
+}) {
+  const offerers = exportOfferers(list.wants);
+  const [filterKind, setFilterKind] = useState<ExportFilter["kind"]>("all");
+  const [offererId, setOffererId] = useState<string>(() => offerers[0]?.id ?? "");
+  const [sort, setSort] = useState<ExportSort>("default");
+  const [copyStatus, setCopyStatus] = useState("");
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current) clearTimeout(copyTimer.current);
+    };
+  }, []);
+
+  const activeOffererId = offerers.some((item) => item.id === offererId)
+    ? offererId
+    : (offerers[0]?.id ?? "");
+
+  const filter: ExportFilter =
+    filterKind === "offerer"
+      ? { kind: "offerer", memberId: activeOffererId }
+      : { kind: filterKind };
+
+  const filtered = sortWantsForExport(
+    filterWantsForExport(list.wants, filter),
+    sort,
+  );
+  const text = buildExportText(filtered, list.unresolvedImports, filter.kind);
+  const issues = list.unresolvedImports.length;
+  const canDownload =
+    filtered.length > 0 && (filter.kind !== "offerer" || Boolean(activeOffererId));
+
+  function chooseFilter(next: ExportFilter["kind"]) {
+    setFilterKind(next);
+    if (next === "offerer" && !activeOffererId && offerers.length) {
+      setOffererId(offerers[0].id);
+    }
+  }
+
+  async function copyList() {
+    if (!filtered.length) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyStatus("Copied!");
+      if (copyTimer.current) clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopyStatus(""), 2000);
+    } catch {
+      setCopyStatus(
+        "Couldn’t access clipboard. Select and copy the preview text above.",
+      );
+    }
+  }
+
+  return (
+    <Dialog
+      title="Export wantlist"
+      subtitle={`${list.member.name}'s wantlist`}
+      close={close}
+      status={copyStatus}
+    >
+      <div className="export-dialog">
+        {issues > 0 && (
+          <div className="export-warning">
+            <p className="muted">
+              {issues} unmatched imported line(s) won’t be included as cards.
+            </p>
+            {owner && (
+              <button type="button" onClick={onRepair}>
+                Fix matches
+              </button>
+            )}
+          </div>
+        )}
+        <fieldset className="segmented-field">
+          <legend>Include</legend>
+          <div className="segmented three">
+            {(
+              [
+                ["all", "Full list"],
+                ["unoffered", "No offers yet"],
+                ["offerer", "Offered by…"],
+              ] as const
+            ).map(([kind, label]) => (
+              <button
+                key={kind}
+                type="button"
+                aria-pressed={filterKind === kind}
+                className={filterKind === kind ? "selected" : ""}
+                onClick={() => chooseFilter(kind)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </fieldset>
+        {filterKind === "offerer" &&
+          (offerers.length ? (
+            <label>
+              Offered by
+              <select
+                value={activeOffererId}
+                onChange={(e) => setOffererId(e.target.value)}
+              >
+                {offerers.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name} ({item.count} cards)
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <p className="muted">No open offers on this wantlist yet.</p>
+          ))}
+        <label>
+          Sort order
+          <select
+            value={sort}
+            onChange={(e) => setSort(e.target.value as ExportSort)}
+          >
+            <option value="default">List order</option>
+            <option value="name">Name (A–Z)</option>
+            <option value="set">Set</option>
+            <option value="type">Type</option>
+            <option value="color">Color &amp; rarity</option>
+          </select>
+        </label>
+        <p className="muted export-count">
+          {filtered.length} of {list.wants.length} cards
+        </p>
+        <pre className="export-preview">
+          {filtered.length ? text : "No cards match this filter."}
+        </pre>
+        <div className="export-actions">
+          <button
+            type="button"
+            disabled={!filtered.length}
+            onClick={() => void copyList()}
+          >
+            Copy list
+          </button>
+          {canDownload ? (
+            <a
+              className="button primary"
+              href={buildExportUrl(list.member.id, filter, sort)}
+            >
+              Download .txt
+            </a>
+          ) : (
+            <button type="button" className="primary" disabled>
+              Download .txt
+            </button>
+          )}
+        </div>
+      </div>
     </Dialog>
   );
 }

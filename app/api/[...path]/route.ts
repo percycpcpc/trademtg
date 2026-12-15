@@ -42,6 +42,14 @@ import {
 } from "../../../lib/import-service";
 import { isRestrictForeignKeyError } from "../../../lib/prisma-errors";
 import { lookupCardPrices, normalizePriceIds } from "../../../lib/card-prices";
+import type { Want } from "../../../lib/client-types";
+import {
+  buildExportText,
+  ExportParamError,
+  filterWantsForExport,
+  parseExportQuery,
+  sortWantsForExport,
+} from "../../../lib/wantlist-export";
 const json = async (r: NextRequest) => {
   try {
     return await r.json();
@@ -265,11 +273,23 @@ export async function GET(
     if (p[0] === "members" && p[2] === "export") {
       if (!validUuid(p[1]))
         throw new ApiError(400, "INVALID_ID", "Invalid member ID");
+      let exportQuery;
+      try {
+        exportQuery = parseExportQuery(r.nextUrl.searchParams);
+      } catch (e) {
+        if (e instanceof ExportParamError)
+          throw new ApiError(e.status, e.code, e.message);
+        throw e;
+      }
       const list = await snapshot(p[1]);
+      const wants = sortWantsForExport(
+        filterWantsForExport(list.wants as Want[], exportQuery.filter),
+        exportQuery.sort,
+      );
       if (r.nextUrl.searchParams.get("format") === "json") {
         return Response.json({
           member: { id: list.member.id, name: list.member.name, revision: list.member.revision },
-          wants: list.wants.map((w: any) => ({ name: w.cardName, qty: w.qty, scryfallId: w.scryfallId })),
+          wants: wants.map((w: any) => ({ name: w.cardName, qty: w.qty, scryfallId: w.scryfallId })),
           unresolved: list.unresolvedImports.map((l: any) => ({
             lineNo: l.lineNo,
             line: l.rawText,
@@ -277,17 +297,7 @@ export async function GET(
           })),
         });
       }
-      const lines = list.wants.map(
-        (w: any) =>
-          w.anyVersion
-            ? `${w.qty} ${w.cardName}`
-            : `${w.qty} ${w.cardName} (${w.setCode.toUpperCase()})`,
-      );
-      for (const l of list.unresolvedImports)
-        lines.push(`# unresolved: ${l.rawText.replace(/\s+/g, " ")}`);
-      if (!list.unresolvedImports.length)
-        lines.push("# 0 unresolved line(s) excluded");
-      const body = lines.length ? lines.join("\n") + "\n" : "";
+      const body = buildExportText(wants, list.unresolvedImports, exportQuery.filter.kind);
       return new Response(body, {
         headers: {
           "content-type": "text/plain; charset=utf-8",
@@ -340,23 +350,46 @@ export async function GET(
       const name = r.nextUrl.searchParams.get("name")?.trim();
       if (!name) throw new ApiError(422, "INVALID_NAME", "Card name required");
       const query = `!"${name}" unique:prints`;
-      const x = await fetch(
-        `https://api.scryfall.com/cards/search?q=${encodeURIComponent(query)}&order=released&dir=desc`,
-        { headers: { "User-Agent": "TradeMTG/1.0" }, cache: "no-store" },
-      );
-      if (!x.ok)
-        throw new ApiError(
-          x.status === 404 ? 422 : 503,
-          x.status === 404 ? "CARD_NOT_FOUND" : "CARD_LOOKUP_UNAVAILABLE",
-          "Card could not be resolved",
-        );
-      return Response.json({
-        prints: ((await x.json()).data ?? []).map((card: any) => ({
-          ...cardDto(card),
-          releasedAt: card.released_at,
-          finishes: card.finishes ?? [],
-        })),
-      });
+      const prints: Array<
+        ReturnType<typeof cardDto> & {
+          setName: string;
+          releasedAt: string;
+          finishes: string[];
+        }
+      > = [];
+      let nextUrl: string | null =
+        `https://api.scryfall.com/cards/search?q=${encodeURIComponent(query)}&order=released&dir=desc`;
+      for (let page = 0; page < 3 && nextUrl; page++) {
+        if (page > 0) await new Promise((resolve) => setTimeout(resolve, 110));
+        const x: Response = await fetch(nextUrl, {
+          headers: { "User-Agent": "TradeMTG/1.0" },
+          cache: "no-store",
+        });
+        if (!x.ok) {
+          if (page === 0 && x.status === 404)
+            return Response.json({ prints: [] });
+          throw new ApiError(
+            503,
+            "CARD_LOOKUP_UNAVAILABLE",
+            "Card could not be resolved",
+          );
+        }
+        const payload: {
+          data?: any[];
+          has_more?: boolean;
+          next_page?: string;
+        } = await x.json();
+        for (const card of payload.data ?? []) {
+          prints.push({
+            ...cardDto(card),
+            setName: card.set_name ?? "",
+            releasedAt: card.released_at ?? "",
+            finishes: card.finishes ?? [],
+          });
+        }
+        nextUrl = payload.has_more && payload.next_page ? payload.next_page : null;
+      }
+      return Response.json({ prints });
     }
     throw new ApiError(404, "NOT_FOUND", "Route not found");
   } catch (e) {

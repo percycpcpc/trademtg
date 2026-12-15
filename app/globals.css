@@ -739,7 +739,38 @@ footer {
 .printing-grid article { position: relative; display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 7px; background: #0d1012; border-radius: 6px; text-align: center; }
 .printing-grid article button { position: absolute; top: 2px; right: 2px; min-width: 28px; min-height: 28px; padding: 0; background: #090b0de8; }
 .all-printings { margin: 22px 0; padding-top: 18px; border-top: 1px solid var(--line); }
-.all-printings-grid { max-height: 320px; overflow: auto; }
+.all-printings h3 { margin: 0 0 10px; }
+.printing-filter { display: flex; flex-direction: column; gap: 5px; margin-bottom: 8px; color: var(--muted); font-size: 12px; }
+.printing-filter input { background: #090b0d; border: 1px solid #444; color: white; border-radius: 5px; padding: 10px; }
+.all-printings-count { margin: 0 0 8px; font-size: 12px; }
+.all-printings-layout { display: grid; gap: 12px; }
+.all-printings-list { display: flex; flex-direction: column; gap: 4px; max-height: 320px; overflow-y: auto; padding-right: 2px; }
+.all-printing-row { display: flex; flex-direction: column; gap: 2px; width: 100%; min-height: 0; padding: 8px 10px; text-align: left; background: #0d1012; border: 1px solid var(--line); border-radius: 6px; }
+.all-printing-row:hover { border-color: var(--acid); }
+.all-printing-row.selected { border-color: var(--acid); background: #1a2415; }
+.all-printing-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.all-printing-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; color: var(--ink); }
+.all-printing-meta { font-size: 12px; }
+.printing-badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 99px; font-size: 11px; line-height: 1.4; }
+.printing-badge.preferred { border: 1px solid var(--acid); background: #1a2a18; color: var(--acid); font-weight: 700; }
+.printing-badge.current { border: 1px solid var(--line); background: #1b2024; color: var(--muted); }
+.printing-preview { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 12px; background: #0d1012; border: 1px solid var(--line); border-radius: 8px; }
+.printing-preview img { width: 200px; max-width: 100%; border-radius: 10px; display: block; }
+.printing-preview-placeholder { width: 200px; max-width: 100%; aspect-ratio: 488 / 680; display: flex; align-items: center; justify-content: center; padding: 12px; text-align: center; background: #171b1e; border: 1px solid var(--line); border-radius: 10px; color: var(--muted); }
+.printing-preview-caption { margin: 0; font-size: 12px; color: var(--muted); text-align: center; }
+.printing-preview-caption strong { color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.printing-preview-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; width: 100%; }
+.printing-preview-actions button { min-height: 36px; padding: 6px 10px; font-size: 13px; }
+@media (min-width: 600px) {
+  .all-printings-layout.has-preview { grid-template-columns: 224px minmax(0, 1fr); align-items: start; }
+}
+.export-dialog { display: flex; flex-direction: column; gap: 14px; }
+.export-warning { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border: 1px solid #805e20; border-radius: 6px; background: #261f13; }
+.export-warning p { margin: 0; }
+.export-count { margin: 0; font-size: 13px; }
+.export-preview { margin: 0; padding: 12px; max-height: 240px; overflow: auto; background: #090b0d; border: 1px solid var(--line); border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.45; color: var(--ink); }
+.export-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.export-actions .button { display: inline-flex; align-items: center; justify-content: center; }
 .printing-placeholder { display: flex; align-items: center; justify-content: center; padding: 3px; background: #20262a; font-size: 8px; }
 .printing-search { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 12px; }
 .printing-search input { background: #090b0d; border: 1px solid #444; color: white; border-radius: 5px; padding: 10px; }
