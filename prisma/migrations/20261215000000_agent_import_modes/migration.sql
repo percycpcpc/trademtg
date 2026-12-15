@@ -1,0 +1,2 @@
+ALTER TABLE "ImportBatch" ADD COLUMN "mode" TEXT NOT NULL DEFAULT 'add';
+ALTER TABLE "ImportLine" ADD COLUMN "op" TEXT;

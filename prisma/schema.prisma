@@ -143,6 +143,7 @@ model ImportBatch {
   memberId    String       @db.Uuid
   requestId   String       @db.Uuid
   contentHash String       @db.VarChar(64)
+  mode        String       @default("add")
   createdAt   DateTime     @default(now()) @db.Timestamptz(3)
   member      Member       @relation(fields: [memberId], references: [id], onDelete: Cascade)
   lines       ImportLine[]
@@ -157,6 +158,7 @@ model ImportLine {
   rawText            String
   parsedName         String?
   qty                Int?
+  op                 String?
   setCode            String?
   collectorNo        String?
   reason             String?

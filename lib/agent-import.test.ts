@@ -1,0 +1,76 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseImport } from "./import-parser";
+import { importNamesMatch, resolveImportLines } from "./import-service";
+
+describe("tolerant decklist parsing", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("matches a double-faced card by its front face", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          data: [
+            {
+              id: "delver-id",
+              name: "Delver of Secrets // Insectile Aberration",
+              set: "isd",
+              collector_number: "68",
+            },
+          ],
+        }),
+      })),
+    );
+    const [line] = await resolveImportLines(parseImport("1 Delver of Secrets (ISD) 68"));
+    expect(line.scryfallId).toBe("delver-id");
+    expect(line.card?.cardName).toBe("Delver of Secrets // Insectile Aberration");
+  });
+
+  it("matches a double-faced card by front face without a set code", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          data: [
+            {
+              id: "delver-id",
+              name: "Delver of Secrets // Insectile Aberration",
+              set: "isd",
+              collector_number: "68",
+            },
+          ],
+        }),
+      })),
+    );
+    const [line] = await resolveImportLines(parseImport("1 Delver of Secrets"));
+    expect(line.scryfallId).toBe("delver-id");
+  });
+
+  it("matches split card full names and front faces", () => {
+    expect(importNamesMatch("Wear // Tear", "Wear // Tear")).toBe(true);
+    expect(importNamesMatch("Wear", "Wear // Tear")).toBe(true);
+    expect(importNamesMatch("Delver of Secrets", "Delver of Secrets // Insectile Aberration")).toBe(true);
+    expect(importNamesMatch("Delver", "Delver of Secrets // Insectile Aberration")).toBe(false);
+  });
+
+  it("ignores basic lands when ignoreBasics is set", () => {
+    const lines = parseImport("1 Plains\n2x Snow-Covered Island\n1 Orcish Bowmasters", {
+      ignoreBasics: true,
+    });
+    expect(lines[0]).toMatchObject({ state: "ignored", parsedName: "Plains" });
+    expect(lines[1]).toMatchObject({ state: "ignored", parsedName: "Snow-Covered Island" });
+    expect(lines[2]).toMatchObject({ state: "unresolved", parsedName: "Orcish Bowmasters" });
+  });
+
+  it("parses +N and -N diff lines and flags invalid diff quantities", () => {
+    const lines = parseImport("+2 Haunted Ridge\n-1 Wear // Tear\n3 Sol Ring\n+0 Forest", {
+      mode: "diff",
+    });
+    expect(lines[0]).toMatchObject({ op: "add", qty: 2, parsedName: "Haunted Ridge", state: "unresolved" });
+    expect(lines[1]).toMatchObject({ op: "remove", qty: 1, parsedName: "Wear // Tear", state: "unresolved" });
+    expect(lines[2]).toMatchObject({ op: "add", qty: 3, parsedName: "Sol Ring", state: "unresolved" });
+    expect(lines[3]).toMatchObject({ state: "unresolved", code: "INVALID_LINE" });
+  });
+});

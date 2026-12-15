@@ -33,7 +33,10 @@ import {
 } from "../../../lib/trades-borrowed";
 import { parseImport } from "../../../lib/import-parser";
 import {
+  commitResolvedImport,
   importTargets,
+  parseImportMode,
+  planImportChanges,
   resolveImportLines,
   validateImportCommit,
 } from "../../../lib/import-service";
@@ -97,7 +100,7 @@ async function importReport(
     ...line,
     scryfallId: line.resolvedScryfallId,
   }));
-  const proposed = importTargets(current, lines);
+  const proposed = importTargets(current, lines, batch.mode ?? "add");
   // Initial staging already resolved canonical metadata. Replayed reviews fetch
   // missing printings in collection batches rather than one request per card.
   const missing = proposed.filter((item) => !cards.has(item.scryfallId));
@@ -170,6 +173,25 @@ export async function GET(
     if (p[0] === "members" && p.length === 2) {
       if (!validUuid(p[1]))
         throw new ApiError(400, "INVALID_ID", "Invalid member ID");
+      if (r.nextUrl.searchParams.get("compact") === "1") {
+        const m = await db.member.findUnique({
+          where: { id: p[1] },
+          select: {
+            id: true,
+            name: true,
+            revision: true,
+            wants: {
+              select: { cardName: true, qty: true, scryfallId: true },
+              orderBy: { cardName: "asc" },
+            },
+          },
+        });
+        if (!m) throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
+        return Response.json({
+          member: { id: m.id, name: m.name, revision: m.revision },
+          wants: m.wants.map((w) => ({ name: w.cardName, qty: w.qty, scryfallId: w.scryfallId })),
+        });
+      }
       return Response.json(
         await snapshot(
           p[1],
@@ -241,17 +263,31 @@ export async function GET(
       return Response.json({ borrows: rows.map((borrow) => borrowDto(borrow, p[1])) });
     }
     if (p[0] === "members" && p[2] === "export") {
+      if (!validUuid(p[1]))
+        throw new ApiError(400, "INVALID_ID", "Invalid member ID");
       const list = await snapshot(p[1]);
-      const body =
-        list.wants
-          .map(
-            (w: any) =>
-              w.anyVersion
-                ? `${w.qty} ${w.cardName}`
-                : `${w.qty} ${w.cardName} (${w.setCode.toUpperCase()})`,
-          )
-          .join("\n") +
-        `\n# ${list.unresolvedImports.length} unresolved line(s) excluded\n`;
+      if (r.nextUrl.searchParams.get("format") === "json") {
+        return Response.json({
+          member: { id: list.member.id, name: list.member.name, revision: list.member.revision },
+          wants: list.wants.map((w: any) => ({ name: w.cardName, qty: w.qty, scryfallId: w.scryfallId })),
+          unresolved: list.unresolvedImports.map((l: any) => ({
+            lineNo: l.lineNo,
+            line: l.rawText,
+            reason: l.reason ?? "No exact Scryfall match",
+          })),
+        });
+      }
+      const lines = list.wants.map(
+        (w: any) =>
+          w.anyVersion
+            ? `${w.qty} ${w.cardName}`
+            : `${w.qty} ${w.cardName} (${w.setCode.toUpperCase()})`,
+      );
+      for (const l of list.unresolvedImports)
+        lines.push(`# unresolved: ${l.rawText.replace(/\s+/g, " ")}`);
+      if (!list.unresolvedImports.length)
+        lines.push("# 0 unresolved line(s) excluded");
+      const body = lines.length ? lines.join("\n") + "\n" : "";
       return new Response(body, {
         headers: {
           "content-type": "text/plain; charset=utf-8",
@@ -260,6 +296,8 @@ export async function GET(
       });
     }
     if (p[0] === "members" && p[2] === "imports" && p[3]) {
+      if (!validUuid(p[1]) || !validUuid(p[3]))
+        throw new ApiError(400, "INVALID_ID", "Invalid member or import ID");
       const batch = await db.importBatch.findFirst({
         where: { id: p[3], memberId: p[1] },
         include: { lines: true },
@@ -422,7 +460,15 @@ export async function POST(
       );
     }
     if (p[0] === "members" && p[2] === "imports") {
-      if (b.actorMemberId !== p[1])
+      if (!validUuid(p[1]))
+        throw new ApiError(400, "INVALID_ID", "Invalid member ID");
+      const dryRun = r.nextUrl.searchParams.get("dryRun") === "1" || b.dryRun === true;
+      const commit = !dryRun && (b.commit === true || r.nextUrl.searchParams.get("commit") === "1");
+      const ignoreBasics = b.ignoreBasics === true || r.nextUrl.searchParams.get("ignoreBasics") === "1";
+      const mode = parseImportMode(b.mode ?? r.nextUrl.searchParams.get("mode"));
+      if (!validUuid(b.actorMemberId))
+        throw new ApiError(401, "ACTOR_REQUIRED", "actorMemberId is required");
+      if (b.actorMemberId !== p[1] && !dryRun)
         throw new ApiError(
           403,
           "OWNER_REQUIRED",
@@ -434,6 +480,44 @@ export async function POST(
           "INVALID_REQUEST",
           "requestId and text required",
         );
+      const contentHash = hash({ text: b.text, mode, ignoreBasics });
+
+      if (dryRun) {
+        const member = await db.member.findUnique({
+          where: { id: p[1] },
+          select: { revision: true },
+        });
+        if (!member) throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
+        const lines = await resolveImportLines(parseImport(b.text, { mode, ignoreBasics }));
+        const existing = await db.want.findMany({
+          where: { memberId: p[1] },
+          include: { offers: { select: { status: true, qty: true } } },
+        });
+        const plan = planImportChanges(mode, existing, lines);
+        return Response.json({
+          dryRun: true,
+          revision: member.revision,
+          mode,
+          matched: lines
+            .filter((l) => l.state === "unresolved" && l.scryfallId && l.card)
+            .map((l) => ({
+              lineNo: l.lineNo,
+              rawText: l.rawText,
+              qty: l.qty,
+              op: l.op ?? "add",
+              scryfallId: l.scryfallId,
+              cardName: l.card!.cardName,
+            })),
+          unmatched: plan.unresolved,
+          preview: {
+            added: plan.added,
+            removed: plan.removed,
+            changed: plan.changed,
+            keptWithOpenOffers: plan.keptWithOpenOffers,
+          },
+        });
+      }
+
       const old = await db.importBatch.findUnique({
         where: {
           memberId_requestId: { memberId: p[1], requestId: b.requestId },
@@ -441,15 +525,55 @@ export async function POST(
         include: { lines: true },
       });
       if (old) {
-        if (old.contentHash !== hash(b.text))
+        if (old.contentHash !== contentHash)
           throw new ApiError(
             409,
             "IDEMPOTENCY_KEY_REUSED",
-            "Request ID was reused with different import text",
+            "Request ID was reused with different import input",
           );
+        if (commit) {
+          const receipt = await db.mutationReceipt.findUnique({
+            where: { memberId_requestId: { memberId: p[1], requestId: b.requestId } },
+            select: { id: true },
+          });
+          if (!receipt)
+            throw new ApiError(
+              409,
+              "IDEMPOTENCY_KEY_REUSED",
+              "Request ID was already used to stage this import; commit the staged batch via PUT /api/members/{id}/wants or use a new requestId",
+            );
+          return Response.json(
+            await memberTx(
+              p[1],
+              { ...b, mode, ignoreBasics, commit: true },
+              async () => ({}),
+              { compact: true },
+            ),
+          );
+        }
         return Response.json(await importReport(p[1], old));
       }
-      const contentHash = hash(b.text);
+
+      if (commit) {
+        const lines = await resolveImportLines(parseImport(b.text, { mode, ignoreBasics }));
+        const result = await memberTx(
+          p[1],
+          { ...b, mode, ignoreBasics, commit: true },
+          async (tx) => ({
+            mode,
+            ...(await commitResolvedImport(tx, p[1], {
+              requestId: b.requestId,
+              text: b.text,
+              mode,
+              ignoreBasics,
+              lines,
+            })),
+          }),
+          { compact: true },
+        );
+        return Response.json(result, { status: 201 });
+      }
+
       const duplicate = await db.importBatch.findFirst({
         where: { memberId: p[1], contentHash },
       });
@@ -462,7 +586,7 @@ export async function POST(
           },
           { status: 409 },
         );
-      const lines = await resolveImportLines(parseImport(b.text));
+      const lines = await resolveImportLines(parseImport(b.text, { mode, ignoreBasics }));
       const batch = await serializable(() =>
         db.$transaction(async (tx) => {
           await lockMember(tx, p[1]);
@@ -471,12 +595,14 @@ export async function POST(
               memberId: p[1],
               requestId: b.requestId,
               contentHash,
+              mode,
               lines: {
                 create: lines.map((l) => ({
                   lineNo: l.lineNo,
                   rawText: l.rawText,
                   parsedName: l.parsedName,
                   qty: l.qty,
+                  op: l.op ?? null,
                   setCode: l.setCode,
                   collectorNo: l.collectorNo,
                   reason: l.scryfallId
@@ -754,6 +880,8 @@ export async function PUT(
       return Response.json(
         await memberTx(p[1], b, async (tx) => {
           let importLines: any[] = [];
+          let batchMode: "add" | "replace" | "diff" = "add";
+          let keptWithOpenOffers: { scryfallId: string; cardName: string; qty: number; openOffers: number }[] = [];
           if (b.importBatchId || b.resolveLineIds?.length) {
             if (
               !validUuid(b.importBatchId) ||
@@ -765,6 +893,11 @@ export async function PUT(
                 "INVALID_IMPORT_COMMIT",
                 "Batch and contributing lines are required",
               );
+            const batch = await tx.importBatch.findFirst({
+              where: { id: b.importBatchId, memberId: p[1] },
+              select: { mode: true },
+            });
+            batchMode = parseImportMode(batch?.mode);
             importLines = await tx.importLine.findMany({
               where: {
                 id: { in: b.resolveLineIds },
@@ -784,21 +917,30 @@ export async function PUT(
                 "IMPORT_LINES_CHANGED",
                 "Import lines were already consumed or changed",
               );
-            const contributions = validateImportCommit(b.items, importLines);
+            const contributions = validateImportCommit(b.items, importLines, batchMode);
             const existing = await tx.want.findMany({
-              where: {
-                memberId: p[1],
-                scryfallId: { in: [...contributions.keys()] },
+              where:
+                batchMode === "replace"
+                  ? { memberId: p[1] }
+                  : { memberId: p[1], scryfallId: { in: [...contributions.keys()] } },
+              select: {
+                scryfallId: true,
+                cardName: true,
+                qty: true,
+                offers: { where: { status: "open" }, select: { qty: true } },
               },
-              select: { scryfallId: true, qty: true },
             });
             const current = new Map<string, number>(
               existing.map((x: any) => [x.scryfallId, x.qty]),
             );
             for (const x of b.items) {
+              const delta = contributions.get(x.scryfallId)!;
               const target =
-                (current.get(x.scryfallId) ?? 0) +
-                contributions.get(x.scryfallId)!;
+                batchMode === "replace"
+                  ? delta
+                  : batchMode === "diff"
+                    ? Math.max(0, (current.get(x.scryfallId) ?? 0) + delta)
+                    : (current.get(x.scryfallId) ?? 0) + delta;
               if (x.qty !== target)
                 throw new ApiError(
                   409,
@@ -807,13 +949,46 @@ export async function PUT(
                   { scryfallId: x.scryfallId, targetQty: target },
                 );
             }
+            if (batchMode === "replace") {
+              const toRemove: string[] = [];
+              for (const w of existing) {
+                if (contributions.has(w.scryfallId)) continue;
+                if (w.offers.length > 0)
+                  keptWithOpenOffers.push({
+                    scryfallId: w.scryfallId,
+                    cardName: w.cardName,
+                    qty: w.qty,
+                    openOffers: w.offers.length,
+                  });
+                else toRemove.push(w.scryfallId);
+              }
+              if (toRemove.length)
+                await tx.want.deleteMany({
+                  where: { memberId: p[1], scryfallId: { in: toRemove } },
+                });
+            }
           }
           for (const x of b.items) {
-            if (x.qty === 0)
+            if (x.qty === 0) {
+              if (b.importBatchId) {
+                const active = await tx.offer.findMany({
+                  where: {
+                    want: { memberId: p[1], scryfallId: x.scryfallId },
+                    status: "open",
+                    qty: { gt: 0 },
+                  },
+                });
+                if (active.length)
+                  throw new ApiError(
+                    409,
+                    "OFFER_QTY_CONFLICT",
+                    "Offers exceed new quantity",
+                  );
+              }
               await tx.want.deleteMany({
                 where: { memberId: p[1], scryfallId: x.scryfallId },
               });
-            else {
+            } else {
               const card = cards.find((c) => c.scryfallId === x.scryfallId)!;
               const active = await tx.offer.findMany({
                 where: {
@@ -857,8 +1032,8 @@ export async function PUT(
               where: { id: { in: b.resolveLineIds } },
               data: { state: "resolved" },
             });
-          return { applied: b.items, resolvedLineIds: b.resolveLineIds ?? [] };
-        }),
+          return { applied: b.items, resolvedLineIds: b.resolveLineIds ?? [], ...(keptWithOpenOffers.length ? { keptWithOpenOffers } : {}) };
+        }, { compact: r.nextUrl.searchParams.get("compact") === "1" || b.compact === true }),
       );
     }
     if (p[0] === "offers") {
@@ -1052,7 +1227,9 @@ export async function DELETE(
       if (!target)
         throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
       if (target.revision !== b.expectedRevision)
-        throw new ApiError(409, "STALE_LIST", "List changed");
+        throw new ApiError(409, "REVISION_CONFLICT", "List changed", {
+          revision: target.revision,
+        });
       const affected = [
         ...new Set(
           target.offers

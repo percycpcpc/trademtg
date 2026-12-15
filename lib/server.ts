@@ -15,10 +15,31 @@ export const palette = [
   "#794426",
   "#315A73",
 ];
+const canonicalJson = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(canonicalJson);
+  if (value && typeof value === "object")
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((k) => [k, canonicalJson((value as Record<string, unknown>)[k])]),
+    );
+  return value;
+};
 export const hash = (x: unknown) =>
   createHash("sha256")
-    .update(typeof x === "string" ? x : JSON.stringify(x))
+    .update(typeof x === "string" ? x : JSON.stringify(canonicalJson(x)))
     .digest("hex");
+export function idempotencyPayload(b: Record<string, unknown> | null | undefined) {
+  const {
+    expectedRevision: _expectedRevision,
+    requestId: _requestId,
+    importAgain: _importAgain,
+    compact: _compact,
+    dryRun: _dryRun,
+    ...rest
+  } = b ?? {};
+  return rest;
+}
 export const money = (x: Prisma.Decimal | string) =>
   new Prisma.Decimal(x).toFixed(2);
 export class ApiError extends Error {
@@ -37,7 +58,13 @@ export const fail = (e: unknown) => {
       ? e
       : new ApiError(500, "INTERNAL_ERROR", "Unexpected server error");
   return Response.json(
-    { error: { code: x.code, message: x.message, details: x.details } },
+    {
+      code: x.code,
+      message: x.message,
+      ...(x.details === undefined ? {} : { details: x.details }),
+      // Legacy mirror kept for older browser clients; agents read top-level code/message.
+      error: { code: x.code, message: x.message, details: x.details },
+    },
     { status: x.status },
   );
 };
@@ -292,10 +319,35 @@ export async function serializable<T>(work: () => Promise<T>) {
     "The list is busy; retry your change",
   );
 }
+export type WantRow = { scryfallId: string; cardName: string; qty: number };
+export function diffWantRows(before: WantRow[], after: WantRow[]) {
+  const prev = new Map(before.map((w) => [w.scryfallId, w]));
+  const next = new Map(after.map((w) => [w.scryfallId, w]));
+  const added: WantRow[] = [];
+  const removed: WantRow[] = [];
+  const changed: (WantRow & { previousQty: number })[] = [];
+  for (const [id, w] of next) {
+    const old = prev.get(id);
+    if (!old) added.push({ scryfallId: id, cardName: w.cardName, qty: w.qty });
+    else if (old.qty !== w.qty)
+      changed.push({
+        scryfallId: id,
+        cardName: w.cardName,
+        qty: w.qty,
+        previousQty: old.qty,
+      });
+  }
+  for (const [id, w] of prev)
+    if (!next.has(id))
+      removed.push({ scryfallId: id, cardName: w.cardName, qty: w.qty });
+  return { added, removed, changed };
+}
+const wantRowSelect = { scryfallId: true, cardName: true, qty: true } as const;
 export async function memberMutation(
   owner: string,
   b: any,
   fn: (tx: any) => Promise<any>,
+  opts?: { compact?: boolean },
 ) {
   common(b);
   return serializable(() =>
@@ -309,7 +361,7 @@ export async function memberMutation(
             memberId_requestId: { memberId: owner, requestId: b.requestId },
           },
         });
-        const payloadHash = hash(b);
+        const payloadHash = hash(idempotencyPayload(b));
         if (old) {
           if (old.payloadHash !== payloadHash)
             throw new ApiError(
@@ -322,23 +374,54 @@ export async function memberMutation(
         if (m.revision !== b.expectedRevision)
           throw new ApiError(
             409,
-            "STALE_LIST",
+            "REVISION_CONFLICT",
             "List changed; refresh and retry",
             { revision: m.revision },
           );
+        const before = opts?.compact
+          ? await tx.want.findMany({
+              where: { memberId: owner },
+              select: wantRowSelect,
+            })
+          : [];
         const result = await fn(tx);
         await tx.member.update({
           where: { id: owner },
           data: { revision: { increment: 1 } },
         });
-        const list = await snapshot(owner, b.actorMemberId, tx);
-        const value = { ...result, list, revision: list.member.revision };
+        let value: Record<string, unknown>;
+        if (opts?.compact) {
+          const [after, unresolvedRows] = await Promise.all([
+            tx.want.findMany({
+              where: { memberId: owner },
+              select: wantRowSelect,
+            }),
+            tx.importLine.findMany({
+              where: { batch: { memberId: owner }, state: "unresolved" },
+              select: { rawText: true, reason: true },
+              orderBy: [{ batch: { createdAt: "asc" } }, { lineNo: "asc" }],
+              take: 50,
+            }),
+          ]);
+          value = {
+            ...result,
+            revision: m.revision + 1,
+            ...diffWantRows(before, after),
+            unresolved: unresolvedRows.map((l: any) => ({
+              line: l.rawText,
+              reason: l.reason ?? "No exact Scryfall match",
+            })),
+          };
+        } else {
+          const list = await snapshot(owner, b.actorMemberId, tx);
+          value = { ...result, list, revision: list.member.revision };
+        }
         await tx.mutationReceipt.create({
           data: {
             memberId: owner,
             requestId: b.requestId,
             payloadHash,
-            response: value,
+            response: value as Prisma.InputJsonValue,
           },
         });
         return value;
