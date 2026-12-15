@@ -24,7 +24,7 @@ Interpretation for per-person lists: each member's wantlist page IS this gallery
 - **Click a card = act, never navigate.** Owner clicking own want → manage (edit qty, remove, view/accept offers). Other member clicking → offer form (qty + HKD price + reference price shown).
 - Rarity gem per card (mythic orange / rare gold / uncommon silver / common dark), color-grouped sections (White → Blue → Black → Red → Green → Multi → Colorless), rarity sort within group.
 - Every edit autosaves (debounced PUT + Saving…/Saved indicator). No native `alert`/`confirm`/`prompt` anywhere — inline confirms/modals.
-- Export own list as `<qty> <name> (SET)` lines.
+- Export any member's list as `<qty> <name> (SET)` lines. The Export .txt button is visible to everyone (not limited to the list owner); Import list / Add one card / Fix matches remain owner-only.
 
 ## Data model (sketch — astra refines)
 

@@ -419,12 +419,16 @@ export function GalleryApp({ initial }: { initial: List }) {
             </select>
           </label>
         </div>
-        {owner && tab === "wantlist" && (
+        {tab === "wantlist" && (
           <nav>
-            <button className="primary" onClick={() => setPanel("import")}>
-              Import list
-            </button>
-            <button onClick={() => setPanel("add")}>Add one card</button>
+            {owner && (
+              <>
+                <button className="primary" onClick={() => setPanel("import")}>
+                  Import list
+                </button>
+                <button onClick={() => setPanel("add")}>Add one card</button>
+              </>
+            )}
             {!list.wants.length ? (
               <button disabled title="Add or match a card before exporting.">
                 Export .txt
@@ -476,25 +480,27 @@ export function GalleryApp({ initial }: { initial: List }) {
             <button onClick={() => store.refresh(actor)}>Retry</button>
           </p>
         )}
-        {exporting && owner && (
+        {exporting && tab === "wantlist" && (
           <aside className="toolbar-panel">
             <p>
               {issues} unmatched lines won’t be included. Export the{" "}
-              {list.wants.length} cards already on your list?
+              {list.wants.length} cards already on {owner ? "your" : "this"} list?
             </p>
             {list.wants.length ? (
               exportLink
             ) : (
               <p>Add or match a card before exporting.</p>
             )}
-            <button
-              onClick={() => {
-                setExporting(false);
-                setPanel("repair");
-              }}
-            >
-              Fix matches
-            </button>
+            {owner && (
+              <button
+                onClick={() => {
+                  setExporting(false);
+                  setPanel("repair");
+                }}
+              >
+                Fix matches
+              </button>
+            )}
             <button onClick={() => setExporting(false)}>Cancel</button>
           </aside>
         )}
