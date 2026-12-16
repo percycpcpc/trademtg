@@ -20,7 +20,7 @@ export function parseImport(text:string,opts:ImportParseOptions={}):ParsedLine[]
   if(mode==="diff"){
    const d=s.match(/^([+-]?)(\d+)(?:[xX])?[ \t]+(.+)$/);
    if(d){op=d[1]==="-"?"remove":"add";qty=Number(d[2]);s=d[3].trim();invalid=!Number.isInteger(qty)||qty<1||qty>9999}
-   else if(/^[+-]/.test(s)) invalid=true;
+   else if(/^(?:[+-]|\d|\.\d)/.test(s)) invalid=true;
   }else{
    const q=s.match(/^(\d+)(?:[xX])?[ \t]+(.+)$/);
    if(!q&&/^[+-]?(?:\d|\.\d)/.test(s)) invalid=true;

@@ -71,4 +71,24 @@ describe("agent discoverability", () => {
   it("buildOpenApiSpec is deterministic", () => {
     expect(buildOpenApiSpec()).toEqual(buildOpenApiSpec());
   });
+
+  it("documents /offers/{id}/done without undo/done flag, /trades cursor as string, and PATCH /offers/{id} withdrawal", () => {
+    const spec = buildOpenApiSpec();
+    const donePost = spec.paths["/api/offers/{id}/done"].post;
+    expect(donePost.summary.toLowerCase()).not.toContain("undo");
+    expect(donePost.requestBody.content["application/json"].schema.properties).not.toHaveProperty("done");
+
+    const tradesParams = spec.paths["/api/members/{id}/trades"].get.parameters;
+    const cursorParam = tradesParams.find((p: any) => p.name === "cursor");
+    expect(cursorParam?.schema).toEqual({ type: "string" });
+    expect((cursorParam?.schema as any)?.format).toBeUndefined();
+
+    const offerPatchSchema = spec.paths["/api/offers/{id}"].patch.requestBody.content["application/json"].schema as {
+      properties: Record<string, unknown>;
+      required: string[];
+    };
+    expect(offerPatchSchema.properties.status).toMatchObject({ enum: ["withdrawn"] });
+    expect(offerPatchSchema.required).not.toContain("qty");
+    expect(offerPatchSchema.required).not.toContain("finish");
+  });
 });

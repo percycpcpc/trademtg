@@ -40,6 +40,12 @@ export function idempotencyPayload(b: Record<string, unknown> | null | undefined
   } = b ?? {};
   return rest;
 }
+export function idempotencyHash(
+  b: Record<string, unknown> | null | undefined,
+  scope?: string,
+) {
+  return hash({ scope: scope ?? null, payload: idempotencyPayload(b) });
+}
 export const money = (x: Prisma.Decimal | string) =>
   new Prisma.Decimal(x).toFixed(2);
 export class ApiError extends Error {
@@ -347,7 +353,7 @@ export async function memberMutation(
   owner: string,
   b: any,
   fn: (tx: any) => Promise<any>,
-  opts?: { compact?: boolean },
+  opts?: { compact?: boolean; scope?: string },
 ) {
   common(b);
   return serializable(() =>
@@ -361,7 +367,7 @@ export async function memberMutation(
             memberId_requestId: { memberId: owner, requestId: b.requestId },
           },
         });
-        const payloadHash = hash(idempotencyPayload(b));
+        const payloadHash = idempotencyHash(b, opts?.scope);
         if (old) {
           if (old.payloadHash !== payloadHash)
             throw new ApiError(

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   commitResolvedImport,
+  importTargets,
   parseImportMode,
   planImportChanges,
 } from "./import-service";
@@ -110,6 +111,37 @@ describe("planImportChanges", () => {
         code: "UNRESOLVED_LINE",
       },
     ]);
+  });
+});
+
+describe("importTargets 9999 cap across all modes", () => {
+  it("rejects resulting quantities above 9999 for add, replace, and diff", () => {
+    expect(() =>
+      importTargets({ a: 9995 }, [{ scryfallId: "a", qty: 5, state: "unresolved" }], "add"),
+    ).toThrowError(expect.objectContaining({ status: 422, code: "QTY_OUT_OF_RANGE" }));
+
+    expect(() =>
+      importTargets(
+        { a: 1 },
+        [
+          { scryfallId: "a", qty: 6000, state: "unresolved" },
+          { scryfallId: "a", qty: 4000, state: "unresolved" },
+        ],
+        "replace",
+      ),
+    ).toThrowError(expect.objectContaining({ status: 422, code: "QTY_OUT_OF_RANGE" }));
+
+    expect(() =>
+      importTargets(
+        { a: 9998 },
+        [{ scryfallId: "a", qty: 2, op: "add", state: "unresolved" }],
+        "diff",
+      ),
+    ).toThrowError(expect.objectContaining({ status: 422, code: "QTY_OUT_OF_RANGE" }));
+
+    expect(
+      importTargets({ a: 9995 }, [{ scryfallId: "a", qty: 4, state: "unresolved" }], "add"),
+    ).toEqual([{ scryfallId: "a", currentQty: 9995, importQty: 4, targetQty: 9999 }]);
   });
 });
 

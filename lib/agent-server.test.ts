@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, db, fail, hash, idempotencyPayload, memberMutation } from "./server";
+import { ApiError, db, fail, hash, idempotencyHash, idempotencyPayload, memberMutation } from "./server";
 
 const MEMBER = "11111111-1111-4111-8111-111111111111";
 const ACTOR = MEMBER;
@@ -110,7 +110,7 @@ describe("memberMutation compact + revision conflict", () => {
     const original = { actorMemberId: ACTOR, requestId: REQ, expectedRevision: 4, text: "1 Sol Ring" };
     const stored = { revision: 5, added: [], removed: [], changed: [], unresolved: [] };
     tx.mutationReceipt.findUnique.mockResolvedValueOnce({
-      payloadHash: hash(idempotencyPayload(original)),
+      payloadHash: idempotencyHash(original),
       response: stored,
     } as any);
     const result = await memberMutation(
@@ -122,5 +122,36 @@ describe("memberMutation compact + revision conflict", () => {
       { compact: true },
     );
     expect(result).toEqual(stored);
+  });
+
+  it("rejects reusing a requestId with the same actor/body across different scopes", async () => {
+    const tx = mockTx(6);
+    const body = { actorMemberId: ACTOR, requestId: REQ, expectedRevision: 6 };
+    const stored = { deletedId: "want-1", revision: 7 };
+    tx.mutationReceipt.findUnique.mockResolvedValueOnce({
+      payloadHash: idempotencyHash(body, "DELETE /api/wants/:id:want-1"),
+      response: stored,
+    } as any);
+    await expect(
+      memberMutation(
+        MEMBER,
+        body,
+        async () => ({ deletedId: "offer-1" }),
+        { scope: "DELETE /api/offers/:id:offer-1" },
+      ),
+    ).rejects.toMatchObject({ status: 409, code: "IDEMPOTENCY_KEY_REUSED" });
+
+    tx.mutationReceipt.findUnique.mockResolvedValueOnce({
+      payloadHash: idempotencyHash(body, "DELETE /api/wants/:id:want-1"),
+      response: stored,
+    } as any);
+    await expect(
+      memberMutation(
+        MEMBER,
+        body,
+        async () => ({ deletedId: "want-2" }),
+        { scope: "DELETE /api/wants/:id:want-2" },
+      ),
+    ).rejects.toMatchObject({ status: 409, code: "IDEMPOTENCY_KEY_REUSED" });
   });
 });

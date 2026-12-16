@@ -1,5 +1,6 @@
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+import { Prisma } from "@prisma/client";
 import { NextRequest } from "next/server";
 import {
   ApiError,
@@ -31,8 +32,9 @@ import {
   paginationLimit,
   tradeSnapshotQuantities,
 } from "../../../lib/trades-borrowed";
-import { parseImport } from "../../../lib/import-parser";
+import { nameKey, parseImport } from "../../../lib/import-parser";
 import {
+  cardsByIds,
   commitResolvedImport,
   importTargets,
   parseImportMode,
@@ -439,20 +441,25 @@ export async function POST(
       const input = parseBorrowBody(b);
       const card = await cardById(input.scryfallId);
       return Response.json(
-        await memberTx(input.borrowerId, b, async (tx) => {
-          const borrow = await tx.borrow.create({
-            data: {
-              borrowerId: input.borrowerId,
-              lenderId: input.lenderId,
-              scryfallId: input.scryfallId,
-              cardName: card.cardName,
-              imageUrl: card.imageUrl,
-              qty: input.qty,
-            },
-            include: { borrower: true, lender: true },
-          });
-          return { borrow: borrowDto(borrow, input.borrowerId) };
-        }),
+        await memberTx(
+          input.borrowerId,
+          b,
+          async (tx) => {
+            const borrow = await tx.borrow.create({
+              data: {
+                borrowerId: input.borrowerId,
+                lenderId: input.lenderId,
+                scryfallId: input.scryfallId,
+                cardName: card.cardName,
+                imageUrl: card.imageUrl,
+                qty: input.qty,
+              },
+              include: { borrower: true, lender: true },
+            });
+            return { borrow: borrowDto(borrow, input.borrowerId) };
+          },
+          { scope: `POST /api/borrows:${input.borrowerId}` },
+        ),
         { status: 201 },
       );
     }
@@ -472,23 +479,28 @@ export async function POST(
           reason: line.reason ?? (line.parsedName ? "No exact Scryfall match" : "Invalid line"),
         }));
       return Response.json(
-        await memberTx(borrowerId, b, async (tx) => {
-          const lender = await tx.member.findUnique({ where: { id: lenderId }, select: { id: true } });
-          if (!lender) throw new ApiError(404, "MEMBER_NOT_FOUND", "Lender not found");
-          if (resolved.length)
-            await tx.borrow.createMany({
-              data: resolved.map((line) => ({
-                borrowerId,
-                lenderId,
-                scryfallId: line.scryfallId!,
-                cardName: line.card!.cardName,
-                imageUrl: line.card!.imageUrl,
-                qty: line.qty!,
-                status: "outstanding" as const,
-              })),
-            });
-          return { added: resolved.length, skipped };
-        }),
+        await memberTx(
+          borrowerId,
+          b,
+          async (tx) => {
+            const lender = await tx.member.findUnique({ where: { id: lenderId }, select: { id: true } });
+            if (!lender) throw new ApiError(404, "MEMBER_NOT_FOUND", "Lender not found");
+            if (resolved.length)
+              await tx.borrow.createMany({
+                data: resolved.map((line) => ({
+                  borrowerId,
+                  lenderId,
+                  scryfallId: line.scryfallId!,
+                  cardName: line.card!.cardName,
+                  imageUrl: line.card!.imageUrl,
+                  qty: line.qty!,
+                  status: "outstanding" as const,
+                })),
+              });
+            return { added: resolved.length, skipped };
+          },
+          { scope: `POST /api/borrows/import:${borrowerId}` },
+        ),
         { status: 201 },
       );
     }
@@ -558,17 +570,17 @@ export async function POST(
         include: { lines: true },
       });
       if (old) {
-        if (old.contentHash !== contentHash)
+        if (old.contentHash !== contentHash || old.mode !== mode)
           throw new ApiError(
             409,
             "IDEMPOTENCY_KEY_REUSED",
             "Request ID was reused with different import input",
           );
+        const receipt = await db.mutationReceipt.findUnique({
+          where: { memberId_requestId: { memberId: p[1], requestId: b.requestId } },
+          select: { id: true },
+        });
         if (commit) {
-          const receipt = await db.mutationReceipt.findUnique({
-            where: { memberId_requestId: { memberId: p[1], requestId: b.requestId } },
-            select: { id: true },
-          });
           if (!receipt)
             throw new ApiError(
               409,
@@ -580,10 +592,16 @@ export async function POST(
               p[1],
               { ...b, mode, ignoreBasics, commit: true },
               async () => ({}),
-              { compact: true },
+              { compact: true, scope: `POST /api/members/:id/imports:${p[1]}` },
             ),
           );
         }
+        if (receipt)
+          throw new ApiError(
+            409,
+            "IDEMPOTENCY_KEY_REUSED",
+            "Request ID was already used for a committed mutation",
+          );
         return Response.json(await importReport(p[1], old));
       }
 
@@ -602,60 +620,155 @@ export async function POST(
               lines,
             })),
           }),
-          { compact: true },
+          { compact: true, scope: `POST /api/members/:id/imports:${p[1]}` },
         );
         return Response.json(result, { status: 201 });
       }
 
+      const existingReceipt = await db.mutationReceipt.findUnique({
+        where: { memberId_requestId: { memberId: p[1], requestId: b.requestId } },
+        select: { id: true },
+      });
+      if (existingReceipt)
+        throw new ApiError(
+          409,
+          "IDEMPOTENCY_KEY_REUSED",
+          "Request ID was already used for a committed mutation",
+        );
+
+      const memberExists = await db.member.findUnique({
+        where: { id: p[1] },
+        select: { id: true },
+      });
+      if (!memberExists)
+        throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
+
       const duplicate = await db.importBatch.findFirst({
         where: { memberId: p[1], contentHash },
       });
-      if (duplicate && !b.importAgain)
+      if (duplicate && !b.importAgain) {
+        const message =
+          "This list was imported before; importing again adds quantities";
         return Response.json(
           {
+            code: "IMPORT_DUPLICATE",
+            message,
             duplicateWarning: true,
-            message:
-              "This list was imported before; importing again adds quantities",
+            error: { code: "IMPORT_DUPLICATE", message },
           },
           { status: 409 },
         );
+      }
       const lines = await resolveImportLines(parseImport(b.text, { mode, ignoreBasics }));
-      const batch = await serializable(() =>
-        db.$transaction(async (tx) => {
-          await lockMember(tx, p[1]);
-          const x = await tx.importBatch.create({
-            data: {
-              memberId: p[1],
-              requestId: b.requestId,
-              contentHash,
-              mode,
-              lines: {
-                create: lines.map((l) => ({
-                  lineNo: l.lineNo,
-                  rawText: l.rawText,
-                  parsedName: l.parsedName,
-                  qty: l.qty,
-                  op: l.op ?? null,
-                  setCode: l.setCode,
-                  collectorNo: l.collectorNo,
-                  reason: l.scryfallId
-                    ? null
-                    : (l.reason ??
-                      (l.parsedName ? "No exact Scryfall match" : null)),
-                  state: l.state,
-                  resolvedScryfallId: l.scryfallId,
-                })),
+      let batch: any;
+      let replayed = false;
+      try {
+        const staged = await serializable(() =>
+          db.$transaction(async (tx) => {
+            await lockMember(tx, p[1]);
+            const member = await tx.member.findUnique({
+              where: { id: p[1] },
+              select: { id: true },
+            });
+            if (!member)
+              throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
+            const txReceipt = await tx.mutationReceipt.findUnique({
+              where: { memberId_requestId: { memberId: p[1], requestId: b.requestId } },
+              select: { id: true },
+            });
+            if (txReceipt)
+              throw new ApiError(
+                409,
+                "IDEMPOTENCY_KEY_REUSED",
+                "Request ID was already used for a committed mutation",
+              );
+            const existingBatch = await tx.importBatch.findUnique({
+              where: {
+                memberId_requestId: { memberId: p[1], requestId: b.requestId },
               },
+              include: { lines: true },
+            });
+            if (existingBatch) {
+              if (existingBatch.contentHash !== contentHash || existingBatch.mode !== mode)
+                throw new ApiError(
+                  409,
+                  "IDEMPOTENCY_KEY_REUSED",
+                  "Request ID was reused with different import input",
+                );
+              return { batch: existingBatch, replayed: true };
+            }
+            const existingWants = await tx.want.findMany({
+              where: { memberId: p[1] },
+              select: { scryfallId: true, qty: true },
+            });
+            const currentWants = Object.fromEntries(
+              existingWants.map((w: any) => [w.scryfallId, w.qty]),
+            );
+            importTargets(currentWants, lines, mode);
+            const x = await tx.importBatch.create({
+              data: {
+                memberId: p[1],
+                requestId: b.requestId,
+                contentHash,
+                mode,
+                lines: {
+                  create: lines.map((l) => ({
+                    lineNo: l.lineNo,
+                    rawText: l.rawText,
+                    parsedName: l.parsedName,
+                    qty: l.qty,
+                    op: l.op ?? null,
+                    setCode: l.setCode,
+                    collectorNo: l.collectorNo,
+                    reason: l.scryfallId
+                      ? null
+                      : (l.reason ??
+                        (l.parsedName ? "No exact Scryfall match" : null)),
+                    state: l.state,
+                    resolvedScryfallId: l.scryfallId,
+                  })),
+                },
+              },
+              include: { lines: true },
+            });
+            await tx.member.update({
+              where: { id: p[1] },
+              data: { revision: { increment: 1 } },
+            });
+            return { batch: x, replayed: false };
+          }),
+        );
+        batch = staged.batch;
+        replayed = staged.replayed;
+      } catch (e: any) {
+        if (e?.code === "P2002") {
+          const existingBatch = await db.importBatch.findUnique({
+            where: {
+              memberId_requestId: { memberId: p[1], requestId: b.requestId },
             },
             include: { lines: true },
           });
-          await tx.member.update({
-            where: { id: p[1] },
-            data: { revision: { increment: 1 } },
+          const existingTxReceipt = await db.mutationReceipt.findUnique({
+            where: { memberId_requestId: { memberId: p[1], requestId: b.requestId } },
+            select: { id: true },
           });
-          return x;
-        }),
-      );
+          if (
+            !existingBatch ||
+            existingTxReceipt ||
+            existingBatch.contentHash !== contentHash ||
+            existingBatch.mode !== mode
+          )
+            throw new ApiError(
+              409,
+              "IDEMPOTENCY_KEY_REUSED",
+              "Request ID was reused with different import input",
+            );
+          batch = existingBatch;
+          replayed = true;
+        } else {
+          throw e;
+        }
+      }
       return Response.json(
         await importReport(
           p[1],
@@ -668,7 +781,7 @@ export async function POST(
             ),
           ),
         ),
-        { status: 201 },
+        { status: replayed ? 200 : 201 },
       );
     }
     if (p[0] === "wants" && p[2] === "printings" && p.length === 3) {
@@ -693,26 +806,31 @@ export async function POST(
         );
       const card = cardDto(await lookup.json());
       return Response.json(
-        await memberTx(want.memberId, b, async (tx) => {
-          const existing = await tx.wantPrinting.findFirst({
-            where: { wantId: want.id, scryfallId: b.scryfallId },
-          });
-          if (existing) return {};
-          const count = await tx.wantPrinting.count({ where: { wantId: want.id } });
-          if (count >= 12)
-            throw new ApiError(422, "TOO_MANY_PRINTINGS", "Choose up to 12 acceptable printings");
-          await tx.wantPrinting.create({
-            data: {
-              wantId: want.id,
-              scryfallId: card.scryfallId,
-              cardName: card.cardName,
-              setCode: card.setCode,
-              collectorNo: card.collectorNo,
-              imageUrl: card.imageUrl,
-            },
-          });
-          return {};
-        }),
+        await memberTx(
+          want.memberId,
+          b,
+          async (tx) => {
+            const existing = await tx.wantPrinting.findFirst({
+              where: { wantId: want.id, scryfallId: b.scryfallId },
+            });
+            if (existing) return {};
+            const count = await tx.wantPrinting.count({ where: { wantId: want.id } });
+            if (count >= 12)
+              throw new ApiError(422, "TOO_MANY_PRINTINGS", "Choose up to 12 acceptable printings");
+            await tx.wantPrinting.create({
+              data: {
+                wantId: want.id,
+                scryfallId: card.scryfallId,
+                cardName: card.cardName,
+                setCode: card.setCode,
+                collectorNo: card.collectorNo,
+                imageUrl: card.imageUrl,
+              },
+            });
+            return {};
+          },
+          { scope: `POST /api/wants/:id/printings:${want.id}` },
+        ),
         { status: 201 },
       );
     }
@@ -735,44 +853,53 @@ export async function POST(
           "You cannot make an offer on your own want",
         );
       return Response.json(
-        await memberTx(want.memberId, b, async (tx) => {
-          const qty = parseQty(b.qty);
-          if (qty > want.qty)
-            throw new ApiError(
-              422,
-              "OFFER_QTY_EXCEEDS_WANT",
-              "Offer exceeds wanted quantity",
-            );
-          const finish = parseFinish(b.finish ?? "non-foil");
-          const existing = await tx.offer.findFirst({
-            where: {
-              wantId: want.id,
-              offererId: b.offererId,
-              status: { not: "done" },
-            },
-          });
-          if (existing && existing.status !== "withdrawn")
-            throw new ApiError(409, "OFFER_EXISTS", "Offer already exists");
-          const offer = existing
-            ? await tx.offer.update({
-                where: { id: existing.id },
-                data: { qty, finish, status: "open" },
-              })
-            : await tx.offer.create({
-                data: {
-                  wantId: want.id,
-                  offererId: b.offererId,
-                  qty,
-                  finish,
-                },
-              });
-          return { offer };
-        }),
+        await memberTx(
+          want.memberId,
+          b,
+          async (tx) => {
+            const currentWant = await tx.want.findUnique({
+              where: { id: want.id },
+              include: { offers: { where: { status: "open" } } },
+            });
+            if (!currentWant) throw new ApiError(404, "WANT_NOT_FOUND", "Want not found");
+            const qty = parseQty(b.qty);
+            if (qty > currentWant.qty)
+              throw new ApiError(
+                422,
+                "OFFER_QTY_EXCEEDS_WANT",
+                "Offer exceeds wanted quantity",
+              );
+            const finish = parseFinish(b.finish ?? "non-foil");
+            const existing = await tx.offer.findFirst({
+              where: {
+                wantId: currentWant.id,
+                offererId: b.offererId,
+                status: { not: "done" },
+              },
+            });
+            if (existing && existing.status !== "withdrawn")
+              throw new ApiError(409, "OFFER_EXISTS", "Offer already exists");
+            const offer = existing
+              ? await tx.offer.update({
+                  where: { id: existing.id },
+                  data: { qty, finish, status: "open" },
+                })
+              : await tx.offer.create({
+                  data: {
+                    wantId: currentWant.id,
+                    offererId: b.offererId,
+                    qty,
+                    finish,
+                  },
+                });
+            return { offer };
+          },
+          { scope: `POST /api/wants/:id/offers:${want.id}` },
+        ),
         { status: 201 },
       );
     }
     if (p[0] === "offers" && p[2] === "done" && p.length === 3) {
-      common(b);
       common(b);
       const foundOffer = await db.offer.findUnique({
         where: { id: p[1] },
@@ -786,39 +913,44 @@ export async function POST(
       if (b.actorMemberId !== buyerId && b.actorMemberId !== (foundOffer?.offererId ?? historical?.sellerId))
         throw new ApiError(403, "TRADE_PARTY_REQUIRED", "Only a trade party can finish it");
       return Response.json(
-        await memberTx(buyerId, b, async (tx) => {
-          const offer = await tx.offer.findUnique({ where: { id: p[1] } });
-          if (!offer) throw new ApiError(409, "OFFER_ALREADY_FINISHED", "Offer was already finished");
-          if (offer.status !== "open")
-            throw new ApiError(409, "OFFER_NOT_OPEN", "Only an open offer can be finished");
-          const want = await tx.want.findUnique({ where: { id: offer.wantId } });
-          if (!want) throw new ApiError(409, "WANT_NOT_FOUND", "Want no longer exists");
-          if (offer.offererId === want.memberId)
-            throw new ApiError(400, "SELF_TRADE_NOT_ALLOWED", "You cannot finish a trade with yourself");
-          const quantities = tradeSnapshotQuantities(offer.qty, want.qty);
-          await tx.offer.update({ where: { id: offer.id }, data: { status: "done" } });
-          const trade = await tx.trade.create({
-            data: {
-              offerId: offer.id,
-              sourceOfferId: offer.id,
-              buyerId: want.memberId,
-              sellerId: offer.offererId,
-              scryfallId: want.scryfallId,
-              cardName: want.cardName,
-              imageUrl: want.imageUrl,
-              setCode: want.setCode,
-              collectorNo: want.collectorNo,
-              rarity: want.rarity,
-              finish: offer.finish,
-              ...quantities,
-            },
-            include: { buyer: true, seller: true },
-          });
-          const remaining = want.qty - quantities.deductedQty;
-          if (remaining <= 0) await tx.want.delete({ where: { id: want.id } });
-          else await tx.want.update({ where: { id: want.id }, data: { qty: remaining } });
-          return { trade: tradeDto(trade, buyerId) };
-        }),
+        await memberTx(
+          buyerId,
+          b,
+          async (tx) => {
+            const offer = await tx.offer.findUnique({ where: { id: p[1] } });
+            if (!offer) throw new ApiError(409, "OFFER_ALREADY_FINISHED", "Offer was already finished");
+            if (offer.status !== "open")
+              throw new ApiError(409, "OFFER_NOT_OPEN", "Only an open offer can be finished");
+            const want = await tx.want.findUnique({ where: { id: offer.wantId } });
+            if (!want) throw new ApiError(409, "WANT_NOT_FOUND", "Want no longer exists");
+            if (offer.offererId === want.memberId)
+              throw new ApiError(400, "SELF_TRADE_NOT_ALLOWED", "You cannot finish a trade with yourself");
+            const quantities = tradeSnapshotQuantities(offer.qty, want.qty);
+            await tx.offer.update({ where: { id: offer.id }, data: { status: "done" } });
+            const trade = await tx.trade.create({
+              data: {
+                offerId: offer.id,
+                sourceOfferId: offer.id,
+                buyerId: want.memberId,
+                sellerId: offer.offererId,
+                scryfallId: want.scryfallId,
+                cardName: want.cardName,
+                imageUrl: want.imageUrl,
+                setCode: want.setCode,
+                collectorNo: want.collectorNo,
+                rarity: want.rarity,
+                finish: offer.finish,
+                ...quantities,
+              },
+              include: { buyer: true, seller: true },
+            });
+            const remaining = want.qty - quantities.deductedQty;
+            if (remaining <= 0) await tx.want.delete({ where: { id: want.id } });
+            else await tx.want.update({ where: { id: want.id }, data: { qty: remaining } });
+            return { trade: tradeDto(trade, buyerId) };
+          },
+          { scope: `POST /api/offers/:id/done:${p[1]}` },
+        ),
       );
     }
     throw new ApiError(404, "NOT_FOUND", "Route not found");
@@ -841,10 +973,15 @@ export async function PUT(
       if (b.actorMemberId !== want.memberId)
         throw new ApiError(403, "OWNER_REQUIRED", "Only the owner may change any version");
       return Response.json(
-        await memberTx(want.memberId, b, async (tx) => {
-          await tx.want.update({ where: { id: want.id }, data: { anyVersion: b.anyVersion } });
-          return {};
-        }),
+        await memberTx(
+          want.memberId,
+          b,
+          async (tx) => {
+            await tx.want.update({ where: { id: want.id }, data: { anyVersion: b.anyVersion } });
+            return {};
+          },
+          { scope: `PUT /api/wants/:id:${want.id}` },
+        ),
       );
     }
     if (p[0] === "wants" && p[2] === "printing" && p.length === 3) {
@@ -869,32 +1006,53 @@ export async function PUT(
         );
       const card = cardDto(await lookup.json());
       return Response.json(
-        await memberTx(want.memberId, b, async (tx) => {
-          const current = await tx.want.findUnique({
-            where: { id: want.id },
-            include: { offers: true },
-          });
-          if (!current) throw new ApiError(404, "WANT_NOT_FOUND", "Want not found");
-          const duplicate = await tx.want.findFirst({
-            where: { memberId: current.memberId, scryfallId: b.scryfallId, id: { not: current.id } },
-            select: { id: true },
-          });
-          if (duplicate)
-            throw new ApiError(409, "DUPLICATE_PRINTING", "That printing is already on your list");
-          await tx.want.update({
-            where: { id: current.id },
-            data: card,
-          });
-          return { wantId: current.id, printing: card };
-        }),
+        await memberTx(
+          want.memberId,
+          b,
+          async (tx) => {
+            const current = await tx.want.findUnique({
+              where: { id: want.id },
+              include: { offers: true },
+            });
+            if (!current) throw new ApiError(404, "WANT_NOT_FOUND", "Want not found");
+            if (current.offers.some((o: any) => o.status === "open"))
+              throw new ApiError(
+                409,
+                "OFFER_EXISTS",
+                "Cannot change printing while an open offer exists",
+              );
+            if (nameKey(card.cardName) !== nameKey(current.cardName))
+              throw new ApiError(
+                422,
+                "INVALID_PRINTING",
+                "New printing must be for the same card",
+              );
+            const duplicate = await tx.want.findFirst({
+              where: { memberId: current.memberId, scryfallId: b.scryfallId, id: { not: current.id } },
+              select: { id: true },
+            });
+            if (duplicate)
+              throw new ApiError(409, "DUPLICATE_PRINTING", "That printing is already on your list");
+            await tx.want.update({
+              where: { id: current.id },
+              data: card,
+            });
+            return { wantId: current.id, printing: card };
+          },
+          { scope: `PUT /api/wants/:id/printing:${want.id}` },
+        ),
       );
     }
     if (p[0] === "members" && p[2] === "wants") {
-      if (b.actorMemberId !== p[1] && !b.items?.every((x: any) => x.qty === 0))
+      if (!validUuid(p[1]))
+        throw new ApiError(400, "INVALID_ID", "Invalid member ID");
+      if (!Array.isArray(b.items))
+        throw new ApiError(422, "INVALID_ITEMS", "items must be an array");
+      if (b.actorMemberId !== p[1] && !b.items.every((x: any) => x && x.qty === 0))
         throw new ApiError(403, "OWNER_REQUIRED", "Only owner may add wants");
       const seen = new Set<string>();
-      for (const x of b.items ?? []) {
-        if (!validUuid(x.scryfallId) || seen.has(x.scryfallId))
+      for (const x of b.items) {
+        if (!x || typeof x !== "object" || !validUuid(x.scryfallId) || seen.has(x.scryfallId))
           throw new ApiError(
             422,
             "INVALID_ITEMS",
@@ -905,10 +1063,10 @@ export async function PUT(
         if (x.foilPref !== undefined) parseFoilPref(x.foilPref);
         if (x.targetPriceHkd !== undefined) parseTargetPrice(x.targetPriceHkd);
       }
-      const cards = await Promise.all(
-        (b.items ?? [])
+      const cards = await cardsByIds(
+        b.items
           .filter((x: any) => x.qty > 0)
-          .map((x: any) => cardById(x.scryfallId)),
+          .map((x: any) => x.scryfallId as string),
       );
       return Response.json(
         await memberTx(p[1], b, async (tx) => {
@@ -1022,7 +1180,7 @@ export async function PUT(
                 where: { memberId: p[1], scryfallId: x.scryfallId },
               });
             } else {
-              const card = cards.find((c) => c.scryfallId === x.scryfallId)!;
+              const card = cards.get(x.scryfallId)!;
               const active = await tx.offer.findMany({
                 where: {
                   want: { memberId: p[1], scryfallId: x.scryfallId },
@@ -1066,7 +1224,7 @@ export async function PUT(
               data: { state: "resolved" },
             });
           return { applied: b.items, resolvedLineIds: b.resolveLineIds ?? [], ...(keptWithOpenOffers.length ? { keptWithOpenOffers } : {}) };
-        }, { compact: r.nextUrl.searchParams.get("compact") === "1" || b.compact === true }),
+        }, { compact: r.nextUrl.searchParams.get("compact") === "1" || b.compact === true, scope: `PUT /api/members/:id/wants:${p[1]}` }),
       );
     }
     if (p[0] === "offers") {
@@ -1078,26 +1236,36 @@ export async function PUT(
       if (b.actorMemberId !== offer.offererId)
         throw new ApiError(403, "OFFERER_REQUIRED", "Only offerer may edit");
       return Response.json(
-        await memberTx(offer.want.memberId, b, async (tx) => {
-          if (offer.status !== "open")
-            throw new ApiError(
-              409,
-              "OFFER_NOT_OPEN",
-              "Only an open offer may be edited",
-            );
-          const qty = parseQty(b.qty);
-          if (qty > offer.want.qty)
-            throw new ApiError(
-              422,
-              "OFFER_QTY_EXCEEDS_WANT",
-              "Offer exceeds want",
-            );
-          const o = await tx.offer.update({
-            where: { id: offer.id },
-            data: { qty, finish: parseFinish(b.finish ?? "non-foil") },
-          });
-          return { offer: o };
-        }),
+        await memberTx(
+          offer.want.memberId,
+          b,
+          async (tx) => {
+            const current = await tx.offer.findUnique({
+              where: { id: offer.id },
+              include: { want: true },
+            });
+            if (!current) throw new ApiError(404, "OFFER_NOT_FOUND", "Offer not found");
+            if (current.status !== "open")
+              throw new ApiError(
+                409,
+                "OFFER_NOT_OPEN",
+                "Only an open offer may be edited",
+              );
+            const qty = parseQty(b.qty);
+            if (qty > current.want.qty)
+              throw new ApiError(
+                422,
+                "OFFER_QTY_EXCEEDS_WANT",
+                "Offer exceeds want",
+              );
+            const o = await tx.offer.update({
+              where: { id: current.id },
+              data: { qty, finish: parseFinish(b.finish ?? current.finish) },
+            });
+            return { offer: o };
+          },
+          { scope: `PUT /api/offers/:id:${offer.id}` },
+        ),
       );
     }
     throw new ApiError(404, "NOT_FOUND", "Route not found");
@@ -1118,14 +1286,19 @@ export async function PATCH(
       const found = await db.borrow.findUnique({ where: { id: p[1] } });
       if (!found) throw new ApiError(404, "BORROW_NOT_FOUND", "Borrow entry not found");
       return Response.json(
-        await memberTx(found.borrowerId, b, async (tx) => {
-          const borrow = await tx.borrow.update({
-            where: { id: found.id },
-            data: { status, returnedAt: status === "returned" ? new Date() : null },
-            include: { borrower: true, lender: true },
-          });
-          return { borrow: borrowDto(borrow, found.borrowerId) };
-        }),
+        await memberTx(
+          found.borrowerId,
+          b,
+          async (tx) => {
+            const borrow = await tx.borrow.update({
+              where: { id: found.id },
+              data: { status, returnedAt: status === "returned" ? new Date() : null },
+              include: { borrower: true, lender: true },
+            });
+            return { borrow: borrowDto(borrow, found.borrowerId) };
+          },
+          { scope: `PATCH /api/borrows/:id:${found.id}` },
+        ),
       );
     }
     if (p[0] !== "offers" || p.length !== 2)
@@ -1138,34 +1311,44 @@ export async function PATCH(
     if (b.actorMemberId !== offer.offererId)
       throw new ApiError(403, "OFFERER_REQUIRED", "Only offerer may edit");
     return Response.json(
-      await memberTx(offer.want.memberId, b, async (tx) => {
-        if (offer.status !== "open")
-          throw new ApiError(
-            409,
-            "OFFER_NOT_OPEN",
-            "Only an open offer may be changed",
-          );
-        if (b.status === "withdrawn")
-          return {
-            offer: await tx.offer.update({
-              where: { id: offer.id },
-              data: { status: "withdrawn" },
-            }),
-          };
-        if (b.status !== undefined)
-          throw new ApiError(422, "INVALID_STATUS", "Only withdrawal is supported");
-        const qty = parseQty(b.qty);
-        if (qty > offer.want.qty)
-          throw new ApiError(422, "OFFER_QTY_EXCEEDS_WANT", "Offer exceeds want");
-        const updated = await tx.offer.update({
-          where: { id: offer.id },
-          data: {
-            qty,
-            finish: parseFinish(b.finish ?? "non-foil"),
-          },
-        });
-        return { offer: updated };
-      }),
+      await memberTx(
+        offer.want.memberId,
+        b,
+        async (tx) => {
+          const current = await tx.offer.findUnique({
+            where: { id: offer.id },
+            include: { want: true },
+          });
+          if (!current) throw new ApiError(404, "OFFER_NOT_FOUND", "Offer not found");
+          if (current.status !== "open")
+            throw new ApiError(
+              409,
+              "OFFER_NOT_OPEN",
+              "Only an open offer may be changed",
+            );
+          if (b.status === "withdrawn")
+            return {
+              offer: await tx.offer.update({
+                where: { id: current.id },
+                data: { status: "withdrawn" },
+              }),
+            };
+          if (b.status !== undefined)
+            throw new ApiError(422, "INVALID_STATUS", "Only withdrawal is supported");
+          const qty = parseQty(b.qty);
+          if (qty > current.want.qty)
+            throw new ApiError(422, "OFFER_QTY_EXCEEDS_WANT", "Offer exceeds want");
+          const updated = await tx.offer.update({
+            where: { id: current.id },
+            data: {
+              qty,
+              finish: parseFinish(b.finish ?? current.finish),
+            },
+          });
+          return { offer: updated };
+        },
+        { scope: `PATCH /api/offers/:id:${offer.id}` },
+      ),
     );
   } catch (e) {
     return fail(e);
@@ -1186,15 +1369,20 @@ export async function DELETE(
       if (b.actorMemberId !== want.memberId)
         throw new ApiError(403, "OWNER_REQUIRED", "Only the owner may manage acceptable printings");
       return Response.json(
-        await memberTx(want.memberId, b, async (tx) => {
-          const printing = await tx.wantPrinting.findFirst({
-            where: { id: p[3], wantId: want.id },
-          });
-          if (!printing)
-            throw new ApiError(404, "PRINTING_NOT_FOUND", "Acceptable printing not found");
-          await tx.wantPrinting.delete({ where: { id: printing.id } });
-          return { deletedId: printing.id };
-        }),
+        await memberTx(
+          want.memberId,
+          b,
+          async (tx) => {
+            const printing = await tx.wantPrinting.findFirst({
+              where: { id: p[3], wantId: want.id },
+            });
+            if (!printing)
+              throw new ApiError(404, "PRINTING_NOT_FOUND", "Acceptable printing not found");
+            await tx.wantPrinting.delete({ where: { id: printing.id } });
+            return { deletedId: printing.id };
+          },
+          { scope: `DELETE /api/wants/:id/printings/:printingId:${want.id}/${p[3]}` },
+        ),
       );
     }
     if (p[0] === "members" && p[2] === "import-lines" && p.length === 3) {
@@ -1202,23 +1390,33 @@ export async function DELETE(
       if (b.actorMemberId !== p[1])
         throw new ApiError(403, "OWNER_REQUIRED", "Only the owner may skip imported lines");
       return Response.json(
-        await memberTx(p[1], b, async (tx) => {
-          const result = await tx.importLine.updateMany({
-            where: { batch: { memberId: p[1] }, state: "unresolved" },
-            data: { state: "ignored" },
-          });
-          return { skipped: result.count };
-        }),
+        await memberTx(
+          p[1],
+          b,
+          async (tx) => {
+            const result = await tx.importLine.updateMany({
+              where: { batch: { memberId: p[1] }, state: "unresolved" },
+              data: { state: "ignored" },
+            });
+            return { skipped: result.count };
+          },
+          { scope: `DELETE /api/members/:id/import-lines:${p[1]}` },
+        ),
       );
     }
     if (p[0] === "wants") {
       const w = await db.want.findUnique({ where: { id: p[1] } });
       if (!w) throw new ApiError(404, "WANT_NOT_FOUND", "Want not found");
       return Response.json(
-        await memberTx(w.memberId, b, async (tx) => {
-          await tx.want.delete({ where: { id: w.id } });
-          return { deletedId: w.id };
-        }),
+        await memberTx(
+          w.memberId,
+          b,
+          async (tx) => {
+            await tx.want.delete({ where: { id: w.id } });
+            return { deletedId: w.id };
+          },
+          { scope: `DELETE /api/wants/:id:${w.id}` },
+        ),
       );
     }
     if (p[0] === "offers") {
@@ -1228,10 +1426,15 @@ export async function DELETE(
       });
       if (!o) throw new ApiError(404, "OFFER_NOT_FOUND", "Offer not found");
       return Response.json(
-        await memberTx(o.want.memberId, b, async (tx) => {
-          await tx.offer.delete({ where: { id: o.id } });
-          return { deletedId: o.id };
-        }),
+        await memberTx(
+          o.want.memberId,
+          b,
+          async (tx) => {
+            await tx.offer.delete({ where: { id: o.id } });
+            return { deletedId: o.id };
+          },
+          { scope: `DELETE /api/offers/:id:${o.id}` },
+        ),
       );
     }
     if (p[0] === "import-lines") {
@@ -1242,46 +1445,80 @@ export async function DELETE(
       if (!l)
         throw new ApiError(404, "LINE_NOT_FOUND", "Import line not found");
       return Response.json(
-        await memberTx(l.batch.memberId, b, async (tx) => {
-          await tx.importLine.update({
-            where: { id: l.id },
-            data: { state: "ignored" },
-          });
-          return { deletedId: l.id };
-        }),
+        await memberTx(
+          l.batch.memberId,
+          b,
+          async (tx) => {
+            await tx.importLine.update({
+              where: { id: l.id },
+              data: { state: "ignored" },
+            });
+            return { deletedId: l.id };
+          },
+          { scope: `DELETE /api/import-lines/:id:${l.id}` },
+        ),
       );
     }
-    if (p[0] === "members") {
+    if (p[0] === "members" && p.length === 2) {
+      if (!validUuid(p[1]))
+        throw new ApiError(400, "INVALID_ID", "Invalid member ID");
       common(b);
-      const target = await db.member.findUnique({
-        where: { id: p[1] },
-        include: { offers: { include: { want: true } } },
-      });
-      if (!target)
-        throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
-      if (target.revision !== b.expectedRevision)
-        throw new ApiError(409, "REVISION_CONFLICT", "List changed", {
-          revision: target.revision,
-        });
-      const affected = [
-        ...new Set(
-          target.offers
-            .map((o) => o.want.memberId)
-            .filter((x) => x !== target.id),
-        ),
-      ].sort();
       try {
-        await db.$transaction(async (tx) => {
-          for (const id of affected) {
-            await lockMember(tx, id);
-            await tx.member.update({
-              where: { id },
-              data: { revision: { increment: 1 } },
-            });
-          }
-          await tx.member.delete({ where: { id: target.id } });
-        });
+        const result = await serializable(() =>
+          db.$transaction(
+            async (tx) => {
+              const initial = await tx.member.findUnique({
+                where: { id: p[1] },
+                include: { offers: { include: { want: true } } },
+              });
+              if (!initial)
+                throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
+              const idsToLock = [
+                ...new Set([
+                  p[1],
+                  ...initial.offers.map((o) => o.want.memberId),
+                ]),
+              ].sort();
+              for (const id of idsToLock) await lockMember(tx, id);
+              const target = await tx.member.findUnique({
+                where: { id: p[1] },
+                include: { offers: { include: { want: true } } },
+              });
+              if (!target)
+                throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
+              if (target.revision !== b.expectedRevision)
+                throw new ApiError(409, "REVISION_CONFLICT", "List changed", {
+                  revision: target.revision,
+                });
+              const affected = [
+                ...new Set(
+                  target.offers
+                    .map((o) => o.want.memberId)
+                    .filter((x) => x !== target.id),
+                ),
+              ].sort();
+              const locked = new Set(idsToLock);
+              for (const id of affected) {
+                if (!locked.has(id)) await lockMember(tx, id);
+              }
+              for (const id of affected) {
+                await tx.member.update({
+                  where: { id },
+                  data: { revision: { increment: 1 } },
+                });
+              }
+              await tx.member.delete({ where: { id: target.id } });
+              return {
+                deletedId: target.id,
+                affectedMemberIds: affected,
+              };
+            },
+            { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+          ),
+        );
+        return Response.json(result);
       } catch (e: any) {
+        if (e instanceof ApiError) throw e;
         console.error(
           "[member-delete] code=%s message=%s",
           e?.code,
@@ -1295,10 +1532,6 @@ export async function DELETE(
           );
         throw e;
       }
-      return Response.json({
-        deletedId: target.id,
-        affectedMemberIds: affected,
-      });
     }
     throw new ApiError(404, "NOT_FOUND", "Route not found");
   } catch (e) {

@@ -26,7 +26,17 @@ import {
   validQuantity,
   validTargetPrice,
 } from "../lib/ux";
-import { confirmedDeliveries, deliveryOperations, runDeliveryOperations, sameDeliveries, submissionGuard, type DeliveryOperation } from "../lib/delivery-actions";
+import {
+  confirmedDeliveries,
+  deliveryOperations,
+  describeDeliveryOutcome,
+  describeUncertainRetryError,
+  planPriceLoad,
+  runDeliveryOperations,
+  sameDeliveries,
+  submissionGuard,
+  type DeliveryOperation,
+} from "../lib/delivery-actions";
 import {
   buildExportText,
   buildExportUrl,
@@ -618,6 +628,12 @@ export function GalleryApp({ initial }: { initial: List }) {
           member={list.member}
           actor={actor}
           cacheVersion={cacheVersion}
+          clearCompletionCache={(buyerId) => {
+            for (const [id, cached] of tabCache) {
+              delete cached.deliveries;
+              if (id === buyerId || id === list.member.id) delete cached.trades;
+            }
+          }}
           invalidateAfterCompletion={(buyerId) => {
             for (const [id, cached] of tabCache) {
               delete cached.deliveries;
@@ -817,8 +833,9 @@ function BorrowRow({ row, member, actor, onChange }: { row: Borrow; member: Memb
 
 function moneyUsd(cents: number) { return (cents / 100).toFixed(2); }
 
-function DeliveriesTab({ member, actor, cacheVersion, invalidateAfterCompletion }: {
+function DeliveriesTab({ member, actor, cacheVersion, clearCompletionCache, invalidateAfterCompletion }: {
   member: Member; actor: string | null; cacheVersion: number;
+  clearCompletionCache: (buyerId: string) => void;
   invalidateAfterCompletion: (buyerId: string) => void;
 }) {
   const [data, setData] = useState<DeliveriesResponse | undefined>(
@@ -831,113 +848,211 @@ function DeliveriesTab({ member, actor, cacheVersion, invalidateAfterCompletion 
   const [saving, setSaving] = useState<{ completed: number; total: number }>();
   const [result, setResult] = useState<{ text: string; error: boolean }>();
   const [uncertain, setUncertain] = useState<{ operation: DeliveryOperation; buyerId: string }>();
-  const requestVersion = useRef(0), mounted = useRef(true), actorRef = useRef(actor), guard = useRef(submissionGuard());
+  const requestVersion = useRef(0), priceVersion = useRef(0), prepareVersion = useRef(0);
+  const mounted = useRef(true), actorRef = useRef(actor), memberIdRef = useRef(member.id);
+  const dataRef = useRef(data), confirmingRef = useRef(confirming), savingRef = useRef(saving);
+  const guard = useRef(submissionGuard());
   actorRef.current = actor;
+  memberIdRef.current = member.id;
+  dataRef.current = data;
+  confirmingRef.current = confirming;
+  savingRef.current = saving;
   async function load(force = false) {
     const version = ++requestVersion.current;
-    const cached = force ? undefined : tabCache.get(member.id)?.deliveries;
-    if (cached) { if (version === requestVersion.current) { setData(cached); setLoading(false); } return; }
-    setLoading(true); setError("");
+    const targetMemberId = member.id;
+    const cached = force ? undefined : tabCache.get(targetMemberId)?.deliveries;
+    if (cached) {
+      if (mounted.current && version === requestVersion.current) {
+        setData(cached);
+        setLoading(false);
+      }
+      return;
+    }
+    if (!dataRef.current) setLoading(true);
+    setError("");
     try {
-      const result = await api(`/api/members/${member.id}/deliveries`) as DeliveriesResponse;
+      const response = (await api(`/api/members/${targetMemberId}/deliveries`)) as DeliveriesResponse;
       if (!mounted.current || version !== requestVersion.current) return;
-      tabCache.set(member.id, { ...tabCache.get(member.id), deliveries: result });
-      setData(result);
-    } catch (e) { if (version === requestVersion.current) setError((e as Error).message); }
-    finally { if (version === requestVersion.current) setLoading(false); }
+      tabCache.set(targetMemberId, { ...tabCache.get(targetMemberId), deliveries: response });
+      setData(response);
+    } catch (e) {
+      if (mounted.current && version === requestVersion.current) setError((e as Error).message);
+    } finally {
+      if (mounted.current && version === requestVersion.current) setLoading(false);
+    }
   }
+  const loadRef = useRef(load);
+  loadRef.current = load;
   async function loadPrices(force = false) {
-    const ids = [...new Set((data?.deliveries ?? []).map((item) => item.scryfallId))];
-    if (!ids.length) return;
-    const now = Date.now(), next = { ...prices };
-    const missing = ids.filter((id) => {
-      const hit = priceCache.get(id);
-      if (!force && hit && hit.expires > now) { next[id] = hit.price; return false; }
-      delete next[id];
-      return true;
-    });
+    const priceRequest = ++priceVersion.current;
+    const plan = planPriceLoad(dataRef.current?.deliveries, priceCache, Date.now(), force);
+    const next = { ...plan.cachedPrices };
     setPrices(next);
-    if (!missing.length) { setPriceState("idle"); return; }
-    setPriceState("loading");
+    setPriceState(plan.nextState);
+    if (!plan.missing.length) return;
     const version = requestVersion.current;
     try {
-      for (let offset = 0; offset < missing.length; offset += 75) {
-        const batch = missing.slice(offset, offset + 75);
-        const response = await api(`/api/cards/prices?ids=${encodeURIComponent(batch.join(","))}`) as CardPricesResponse;
-        if (!mounted.current || version !== requestVersion.current) return;
+      for (let offset = 0; offset < plan.missing.length; offset += 75) {
+        const batch = plan.missing.slice(offset, offset + 75);
+        const response = (await api(`/api/cards/prices?ids=${encodeURIComponent(batch.join(","))}`)) as CardPricesResponse;
+        if (!mounted.current || version !== requestVersion.current || priceRequest !== priceVersion.current) return;
         for (const [id, price] of Object.entries(response.prices)) {
-          priceCache.set(id, { price, expires: Date.now() + 300_000 }); next[id] = price;
+          priceCache.set(id, { price, expires: Date.now() + 300_000 });
+          next[id] = price;
         }
         setPrices({ ...next });
-        if (offset + 75 < missing.length) await new Promise((resolve) => setTimeout(resolve, 110));
+        if (offset + 75 < plan.missing.length) await new Promise((resolve) => setTimeout(resolve, 110));
       }
-      setPriceState("idle");
-    } catch { if (mounted.current && version === requestVersion.current) setPriceState("error"); }
+      if (mounted.current && version === requestVersion.current && priceRequest === priceVersion.current)
+        setPriceState("idle");
+    } catch {
+      if (mounted.current && version === requestVersion.current && priceRequest === priceVersion.current)
+        setPriceState("error");
+    }
   }
+  useEffect(() => {
+    setUncertain(undefined);
+    setConfirming(undefined);
+    prepareVersion.current++;
+  }, [member.id, actor]);
   useEffect(() => { void load(true); }, [member.id, cacheVersion]);
   useEffect(() => { if (data) void loadPrices(); }, [data]);
   useEffect(() => {
     mounted.current = true;
-    const focus = () => { if (document.visibilityState === "visible") { void load(true); void loadPrices(); } };
+    const focus = () => {
+      if (
+        document.visibilityState === "visible" &&
+        !confirmingRef.current &&
+        !savingRef.current &&
+        !guard.current.busy
+      ) {
+        void loadRef.current(true);
+      }
+    };
     addEventListener("focus", focus);
-    return () => { mounted.current = false; requestVersion.current++; removeEventListener("focus", focus); };
+    return () => {
+      mounted.current = false;
+      requestVersion.current++;
+      priceVersion.current++;
+      prepareVersion.current++;
+      removeEventListener("focus", focus);
+    };
   }, [member.id]);
 
   async function prepare(group: ReturnType<typeof composeDeliveries>[number]) {
-    if (actor !== member.id || guard.current.busy) return;
+    if (actorRef.current !== member.id || guard.current.busy) return;
+    const token = ++prepareVersion.current;
+    const targetMemberId = member.id;
+    setUncertain(undefined);
     setResult(undefined);
     try {
-      const snapshot = await api(`/api/members/${group.buyer.id}?actorMemberId=${member.id}`) as List;
-      const fresh = confirmedDeliveries(snapshot, member.id);
+      const snapshot = (await api(`/api/members/${group.buyer.id}?actorMemberId=${targetMemberId}`)) as List;
+      if (
+        !mounted.current ||
+        token !== prepareVersion.current ||
+        actorRef.current !== targetMemberId ||
+        memberIdRef.current !== targetMemberId ||
+        guard.current.busy
+      )
+        return;
+      const fresh = confirmedDeliveries(snapshot, targetMemberId);
       let items = group.items;
       if (!sameDeliveries(group.items, fresh.items)) {
-        items = fresh.items.map((item) => ({ ...item, buyer: group.buyer, imageUrl: group.items.find((old) => old.offerId === item.offerId)?.imageUrl ?? null, updatedAt: new Date().toISOString() }));
-        const next = { deliveries: [...(data?.deliveries ?? []).filter((item) => item.buyer.id !== group.buyer.id), ...items] };
-        tabCache.set(member.id, { ...tabCache.get(member.id), deliveries: next }); setData(next);
+        items = fresh.items.map((item) => ({
+          ...item,
+          buyer: group.buyer,
+          imageUrl: item.imageUrl ?? group.items.find((old) => old.offerId === item.offerId)?.imageUrl ?? null,
+          updatedAt: new Date().toISOString(),
+        }));
+        const next = {
+          deliveries: [...(dataRef.current?.deliveries ?? []).filter((item) => item.buyer.id !== group.buyer.id), ...items],
+        };
+        tabCache.set(targetMemberId, { ...tabCache.get(targetMemberId), deliveries: next });
+        setData(next);
       }
-      if (!items.length) { setResult({ text: "These deliveries changed and have been refreshed.", error: true }); return; }
+      if (!items.length) {
+        setResult({ text: "These deliveries changed and have been refreshed.", error: true });
+        return;
+      }
       setConfirming({ buyer: group.buyer, items, revision: fresh.revision });
-    } catch (e) { setResult({ text: (e as Error).message, error: true }); }
+    } catch (e) {
+      if (
+        !mounted.current ||
+        token !== prepareVersion.current ||
+        actorRef.current !== targetMemberId ||
+        memberIdRef.current !== targetMemberId
+      )
+        return;
+      setResult({ text: (e as Error).message, error: true });
+    }
   }
 
   async function complete() {
     const confirmation = confirming;
-    if (!confirmation || actor !== member.id || !guard.current.enter()) return;
-    setSaving({ completed: 0, total: confirmation.items.length }); setResult(undefined);
+    if (!confirmation || actorRef.current !== member.id || !guard.current.enter()) return;
+    prepareVersion.current++;
+    setUncertain(undefined);
+    setSaving({ completed: 0, total: confirmation.items.length });
+    setResult(undefined);
     const operations = deliveryOperations(confirmation.items, member.id, confirmation.revision);
-    const expectedActor = actor;
-    const outcome = await runDeliveryOperations(operations, confirmation.revision,
+    const expectedActor = actorRef.current;
+    const outcome = await runDeliveryOperations(
+      operations,
+      confirmation.revision,
       async (operation) => api(`/api/offers/${operation.offerId}/done`, { method: "POST", body: operation.body }),
       () => mounted.current && actorRef.current === expectedActor,
-      (completed, total) => { setSaving({ completed, total }); invalidateAfterCompletion(confirmation.buyer.id); });
-    guard.current.leave(); setSaving(undefined); setConfirming(undefined);
-    if (outcome.stopped === "complete") {
-      setResult({ text: `Saved ${confirmation.items.reduce((sum, item) => sum + item.qty, 0)} cards delivered to ${confirmation.buyer.name}.`, error: false });
-    } else if (outcome.stopped === "failure") {
-      const failure = outcome.error;
-      const clientError = failure instanceof ApiClientError;
-      const uncertainFailure = !clientError || failure.status >= 500;
-      if (uncertainFailure && outcome.uncertain) setUncertain({ operation: outcome.uncertain, buyerId: confirmation.buyer.id });
-      setResult({ text: uncertainFailure && !outcome.completed ? "Completion could not be confirmed. Retry checking this operation." : `Completed ${outcome.completed} of ${confirmation.items.length} offers. Remaining deliveries have been refreshed.`, error: true });
+      (completed, total) => {
+        setSaving({ completed, total });
+        clearCompletionCache(confirmation.buyer.id);
+      },
+    );
+    guard.current.leave();
+    if (!mounted.current) return;
+    setSaving(undefined);
+    setConfirming(undefined);
+    const httpStatus =
+      outcome.stopped === "failure" && outcome.error instanceof ApiClientError
+        ? outcome.error.status
+        : null;
+    const summary = describeDeliveryOutcome(outcome, confirmation, httpStatus);
+    setUncertain(summary.uncertain);
+    setResult(summary.result);
+    if (summary.shouldInvalidate) {
       invalidateAfterCompletion(confirmation.buyer.id);
+    } else {
+      await load(true);
     }
-    await load(true);
   }
 
   async function retryUncertain() {
-    if (!uncertain || guard.current.busy || !guard.current.enter()) return;
+    const target = uncertain;
+    if (!target || actorRef.current !== member.id || guard.current.busy || !guard.current.enter()) return;
     try {
-      await api(`/api/offers/${uncertain.operation.offerId}/done`, { method: "POST", body: uncertain.operation.body });
-      invalidateAfterCompletion(uncertain.buyerId); setUncertain(undefined);
+      await api(`/api/offers/${target.operation.offerId}/done`, { method: "POST", body: target.operation.body });
+      if (!mounted.current) return;
+      setUncertain(undefined);
       setResult({ text: "The operation was confirmed. Review refreshed remaining deliveries before continuing.", error: false });
-    } catch { setResult({ text: "Completion could not be confirmed. Retry checking this operation.", error: true }); }
-    finally { guard.current.leave(); await load(true); }
+      invalidateAfterCompletion(target.buyerId);
+    } catch (e) {
+      if (!mounted.current) return;
+      const httpStatus = e instanceof ApiClientError ? e.status : null;
+      const retryDecision = describeUncertainRetryError(httpStatus);
+      setResult(retryDecision.result);
+      if (!retryDecision.keepUncertain) {
+        setUncertain(undefined);
+        invalidateAfterCompletion(target.buyerId);
+      } else {
+        await load(true);
+      }
+    } finally {
+      guard.current.leave();
+    }
   }
   const groups = composeDeliveries(data?.deliveries ?? []);
   return <main className="list-main">
     <section className="list-hero"><p>交收清單</p><h1>Deliveries</h1></section>
     <p className="muted">Scryfall USD references for the listed printings; actual exchange values may differ.</p>
-    {result && <p role={result.error ? "alert" : "status"} className={result.error ? "error" : undefined}>{result.text} {uncertain && <button onClick={() => void retryUncertain()}>Retry checking this operation</button>}</p>}
+    {result && <p role={result.error ? "alert" : "status"} className={result.error ? "error" : undefined}>{result.text} {uncertain && actor === member.id && <button onClick={() => void retryUncertain()}>Retry checking this operation</button>}</p>}
     {loading && <p role="status">Loading deliveries…</p>}
     {error && <p role="alert" className="error">{error} <button onClick={() => void load(true)}>Try again</button></p>}
     {priceState === "loading" && <p role="status">Loading estimates…</p>}

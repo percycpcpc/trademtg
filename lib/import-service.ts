@@ -10,6 +10,46 @@ export function importNamesMatch(parsedName: string, foundName: string) {
   const found = nameKey(foundName);
   return found === parsed || found.startsWith(`${parsed} // `);
 }
+export async function cardsByIds(
+  ids: string[],
+): Promise<Map<string, ReturnType<typeof cardDto>>> {
+  const unique = [...new Set(ids)];
+  const cards = new Map<string, ReturnType<typeof cardDto>>();
+  for (let offset = 0; offset < unique.length; offset += 75) {
+    if (offset > 0) await new Promise((resolve) => setTimeout(resolve, 110));
+    const chunk = unique.slice(offset, offset + 75);
+    const response = await fetch("https://api.scryfall.com/cards/collection", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Accept: "application/json",
+        "User-Agent": "TradeMTG/1.0",
+      },
+      body: JSON.stringify({
+        identifiers: chunk.map((id) => ({ id })),
+      }),
+      cache: "no-store",
+    });
+    if (!response.ok)
+      throw new ApiError(
+        503,
+        "CARD_LOOKUP_UNAVAILABLE",
+        "Card lookup is unavailable",
+      );
+    const body = await response.json();
+    for (const card of body.data ?? []) {
+      const dto = cardDto(card);
+      cards.set(dto.scryfallId, dto);
+    }
+  }
+  if (unique.some((id) => !cards.has(id)))
+    throw new ApiError(
+      503,
+      "CARD_LOOKUP_UNAVAILABLE",
+      "Card lookup is unavailable",
+    );
+  return cards;
+}
 async function lookup(identifiers: any[]) {
   const out = new Map<string, any>();
   const cards: any[] = [];
@@ -59,7 +99,7 @@ export async function resolveImportLines(
     .filter(
       (x) => x.line.state === "unresolved" && x.line.parsedName && x.line.qty,
     );
-  for (const [pass, make] of [
+  for (const make of [
     (l: ResolvedLine) =>
       l.setCode && l.collectorNo
         ? { set: l.setCode, collector_number: l.collectorNo }
@@ -69,7 +109,7 @@ export async function resolveImportLines(
         ? { name: frontFaceName(l.parsedName!), set: l.setCode }
         : null,
     (l: ResolvedLine) => ({ name: frontFaceName(l.parsedName!) }),
-  ].entries()) {
+  ]) {
     const pending = candidates.filter((x) => !result[x.index].scryfallId),
       unique = [
         ...new Map(
@@ -86,10 +126,7 @@ export async function resolveImportLines(
     for (const x of pending) {
       const id = make(x.line),
         card = id && found.get(key(id));
-      if (
-        card &&
-        (pass !== 0 || importNamesMatch(x.line.parsedName!, card.name))
-      ) {
+      if (card && importNamesMatch(x.line.parsedName!, card.name)) {
         result[x.index].scryfallId = card.id;
         result[x.index].card = cardDto(card);
       }
@@ -110,18 +147,19 @@ export function importTargets(
     }
   return [...sums].map(([scryfallId, importQty]) => {
     const currentQty = current[scryfallId] ?? 0;
-    if (mode === "diff" && currentQty + importQty > 9999)
+    const targetQty =
+      mode === "replace"
+        ? importQty
+        : mode === "diff"
+          ? Math.max(0, currentQty + importQty)
+          : currentQty + importQty;
+    if (targetQty > 9999)
       throw new ApiError(422, "QTY_OUT_OF_RANGE", "Resulting quantity exceeds 9999");
     return {
       scryfallId,
       currentQty,
       importQty,
-      targetQty:
-        mode === "replace"
-          ? importQty
-          : mode === "diff"
-            ? Math.max(0, currentQty + importQty)
-            : currentQty + importQty,
+      targetQty,
     };
   });
 }
